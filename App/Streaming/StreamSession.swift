@@ -110,6 +110,9 @@ final class StreamSession {
 	@ObservationIgnored private let audio = AudioOutput()
 	@ObservationIgnored private var decoder: VideoDecoder?
 	@ObservationIgnored private var handle: OpaquePointer?
+	@ObservationIgnored private var psnConnectTask: Task<Void, Never>?
+	@ObservationIgnored private var connectionTrace: ConnectionTrace
+	var connectionLogText: String { connectionTrace.report() }
 	@ObservationIgnored private var connectionRef: Unmanaged<Connection>?
 	/// Bumped on every teardown, so late events from an old connection are ignored
 	@ObservationIgnored private var connectionID = 0
@@ -162,6 +165,9 @@ final class StreamSession {
 	/// Each connection has its own decoder, so one still stopping in the background never feeds
 	/// the connection that replaced it.
 	private final class Connection {
+		let trace: ConnectionTrace
+		var psnCancellation: PSNCancellation?
+
 		let session: StreamSession
 		let id: Int
 		let decoder: VideoDecoder
@@ -171,16 +177,31 @@ final class StreamSession {
 		/// Set before the session starts, so the video thread can ask for keyframes.
 		/// Valid until ck_session_destroy, which joins the video thread first.
 		var handle: OpaquePointer?
-		init(session: StreamSession, id: Int, decoder: VideoDecoder) {
+		init(session: StreamSession, id: Int, decoder: VideoDecoder, trace: ConnectionTrace) {
 			self.session = session
 			self.id = id
 			self.decoder = decoder
+			self.trace = trace
 		}
+	}
+
+	private final class PSNCancellation: @unchecked Sendable {
+		let handle: OpaquePointer
+
+		init?() {
+			guard let handle = ck_psn_cancellation_create() else { return nil }
+			self.handle = handle
+		}
+
+		func cancel() { ck_psn_cancellation_request(handle) }
+
+		deinit { ck_psn_cancellation_destroy(handle) }
 	}
 
 	init(console: Console, settings: StreamSettings) {
 		self.console = console
 		self.settings = settings
+		self.connectionTrace = ConnectionTrace(isPSN: console.psnDeviceUID != nil)
 		self.renderer = MetalRenderer()
 		backgrounded = UIApplication.shared.applicationState == .background
 		let center = NotificationCenter.default
@@ -203,7 +224,7 @@ final class StreamSession {
 	// MARK: - Lifecycle
 
 	func start() {
-		guard handle == nil else { return }
+		guard handle == nil, psnConnectTask == nil else { return }
 		// A reconnect that came due while the user is in another app waits for them to come back
 		if backgrounded {
 			resumeInForeground = true
@@ -214,7 +235,15 @@ final class StreamSession {
 			startAfterShutdown = true
 			return
 		}
+		if let latest = latestConsole?(), latest.id == console.id {
+			if latest.host != console.host { log.notice("Console address changed since the stream screen opened, using the new one") }
+			console = latest
+		}
+		let trace = ConnectionTrace(isPSN: console.psnDeviceUID != nil)
+		trace.add("Connecting")
+		connectionTrace = trace
 		guard let renderer else {
+			trace.add("Metal is unavailable", failed: true)
 			state = .ended(error: "Metal isn't available on this device.")
 			return
 		}
@@ -231,10 +260,6 @@ final class StreamSession {
 		qualityLossSum = 0
 		qualityPeak = 0
 		qualityLostAtStart = 0
-		if let latest = latestConsole?(), latest.id == console.id {
-			if latest.host != console.host { log.notice("Console address changed since the stream screen opened, using the new one") }
-			console = latest
-		}
 
 		let codec = settings.effectiveCodec
 		let decoder = VideoDecoder(hevc: codec == .h265, tenBit: settings.hdr)
@@ -266,7 +291,8 @@ final class StreamSession {
 		withUnsafeMutableBytes(of: &config.regist_key) { _ = console.registKey.prefix(16).copyBytes(to: $0) }
 		withUnsafeMutableBytes(of: &config.rp_key) { _ = console.rpKey.prefix(16).copyBytes(to: $0) }
 
-		let ref = Unmanaged.passRetained(Connection(session: self, id: connectionID, decoder: decoder))
+		let connection = Connection(session: self, id: connectionID, decoder: decoder, trace: trace)
+		let ref = Unmanaged.passRetained(connection)
 		connectionRef = ref
 		var callbacks = CKSessionCallbacks()
 		callbacks.user = ref.toOpaque()
@@ -309,20 +335,119 @@ final class StreamSession {
 				connection.session.input.feedback.padInfo(type, a, b, c)
 			}
 		}
-		callbacks.on_log = { _, level, message in
-			guard let message else { return }
+		callbacks.on_log = { user, level, message in
+			guard let user, let message else { return }
 			let text = String(cString: message)
-			if level & 1 != 0 { chiakiLog.error("\(text, privacy: .public)") } else { chiakiLog.info("\(text, privacy: .public)") }
+			let connection = Unmanaged<Connection>.fromOpaque(user).takeUnretainedValue()
+			let failed = level & 1 != 0
+			if connection.trace.isPSN { connection.trace.add(text, failed: failed) }
+			if failed { chiakiLog.error("\(text, privacy: .public)") } else { chiakiLog.info("\(text, privacy: .public)") }
 		}
 
-		let created: OpaquePointer? = console.host.withCString { host in
-			config.host = host
-			return ck_session_create(&config, &callbacks)
+		if let uid = console.psnDeviceUID {
+			guard ck_psn_available(),
+				  let account = console.psnAccountID,
+				  let accountBytes = Data(base64Encoded: account), accountBytes.count == 8,
+				  let deviceBytes = PSNDiscovery.decodeUID(uid) else {
+				trace.add("PSN device, account or native transport validation failed", failed: true)
+				teardown()
+				state = .ended(error: "Invalid PSN configuration.")
+				return
+			}
+			guard let cancellation = PSNCancellation() else {
+				trace.add("PSN cancellation context allocation failed", failed: true)
+				teardown()
+				state = .ended(error: "Couldn't initialize the PSN connection.")
+				return
+			}
+			connection.psnCancellation = cancellation
+			trace.add("Discovered PSN console validated (32-byte DUID, 8-byte account ID)")
+
+			let attemptID = connectionID
+			let savedConfig = config
+			let savedCallbacks = callbacks
+			// Teardown may release the owner's reference while the native callbacks are still active.
+			let retained = ref.retain()
+			psnConnectTask = Task { @MainActor in
+				defer {
+					retained.release()
+					self.psnConnectTask = nil
+				}
+				do {
+					trace.add("PSN OAuth validation started")
+					let authenticationStarted = ProcessInfo.processInfo.systemUptime
+					let credentials = try await PSNAuth.validCredentials()
+					try Task.checkCancellation()
+					guard credentials.accountID == account else {
+						trace.add("The signed-in PSN account changed", failed: true)
+						self.teardown()
+						self.state = .ended(error: "PSN account changed. Find your consoles again.")
+						return
+					}
+					let milliseconds = Int((ProcessInfo.processInfo.systemUptime - authenticationStarted) * 1000)
+					trace.add("PSN OAuth credential valid for selected account, \(milliseconds) ms")
+					guard self.connectionID == attemptID else { return }
+
+					let created: OpaquePointer? = await withCheckedContinuation { continuation in
+						DispatchQueue.global(qos: .userInitiated).async {
+							var cfg = savedConfig
+							var cb = savedCallbacks
+							let result = credentials.accessToken.withCString { token in
+								deviceBytes.withUnsafeBufferPointer { device in
+									accountBytes.withUnsafeBytes { bytes in
+										ck_session_create_psn(&cfg, &cb, token, device.baseAddress,
+											bytes.bindMemory(to: UInt8.self).baseAddress, true, cancellation.handle)
+									}
+								}
+							}
+							continuation.resume(returning: result)
+						}
+					}
+					guard self.connectionID == attemptID, !Task.isCancelled else {
+						if let created {
+							await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+								DispatchQueue.global(qos: .userInitiated).async {
+									ck_session_destroy(created)
+									continuation.resume()
+								}
+							}
+						}
+						return
+					}
+					connection.psnCancellation = nil
+					self.finishConnection(created, ref: ref)
+				} catch {
+					guard self.connectionID == attemptID, !Task.isCancelled else { return }
+					if let urlError = error as? URLError {
+						trace.add("PSN OAuth network error \(urlError.code.rawValue)", failed: true)
+					} else {
+						trace.add("PSN OAuth validation failed", failed: true)
+					}
+					self.teardown()
+					self.state = .ended(error: "PSN authentication failed. Sign in again and reconnect.")
+				}
+			}
+			return
 		}
+
+        let created: OpaquePointer? = console.host.withCString { host in
+            config.host = host
+            return ck_session_create(&config, &callbacks)
+        }
+
+        finishConnection(created, ref: ref)
+    }
+
+    private func finishConnection(
+        _ created: OpaquePointer?,
+        ref: Unmanaged<Connection>
+    ) {
+		let trace = ref.takeUnretainedValue().trace
 		guard let created else {
-			ref.release()
-			connectionRef = nil
-			state = .ended(error: "Couldn't create the Remote Play session.")
+			let diagnostic = trace.failure() ?? "Couldn't create the Remote Play session."
+			trace.add("Session creation failed")
+			teardown()
+			state = .ended(error: diagnostic)
 			return
 		}
 		handle = created
@@ -355,6 +480,7 @@ final class StreamSession {
 		applyMicState()
 
 		let err = ck_session_start(created)
+		trace.add("Native session start result \(err)", failed: err != 0)
 		if err != 0 {
 			teardown()
 			state = .ended(error: "Couldn't start the session (error \(err)).")
@@ -777,6 +903,8 @@ final class StreamSession {
 		micActive = false
 		micConsoleLive = nil
 		let handle = self.handle, decoder = self.decoder, ref = connectionRef
+		psnConnectTask?.cancel()
+		ref?.takeUnretainedValue().psnCancellation?.cancel()
 		self.handle = nil
 		self.decoder = nil
 		connectionRef = nil
@@ -787,7 +915,7 @@ final class StreamSession {
 			ref?.release()
 			return
 		}
-		if waitForShutdown {
+		if waitForShutdown && ref?.takeUnretainedValue().trace.isPSN != true {
 			// Stops and joins chiaki's threads: no callbacks after this
 			ck_session_destroy(handle)
 			decoder?.invalidate()
@@ -845,10 +973,12 @@ final class StreamSession {
 		guard connection == connectionID else { return }
 		switch type {
 		case CK_EVENT_CONNECTED:
+			connectionTrace.add("Stream connected")
 			reconnectAttempt = 0
 			state = .streaming
 			applyMicState()
 		case CK_EVENT_LOGIN_PIN_REQUEST:
+			connectionTrace.add("Console requests login PIN")
 			state = .needsPIN(incorrect: code != 0)
 		case CK_EVENT_KEYBOARD_OPEN:
 			keyboardText = message ?? ""
@@ -857,6 +987,11 @@ final class StreamSession {
 		case CK_EVENT_QUIT:
 			// CHIAKI_QUIT_REASON_STOPPED (1) and ..._REMOTE_SHUTDOWN (12) are normal exits
 			let wasError = code != 1 && code != 12
+			if connectionTrace.isPSN, let message {
+				connectionTrace.add("Disconnect [\(code)] \(message)", failed: wasError)
+			} else {
+				connectionTrace.add("Disconnect reason \(code)", failed: wasError)
+			}
 			// Only retry a connection that was working (or a retry that just failed)
 			let wasPlaying: Bool
 			switch state {
@@ -888,7 +1023,11 @@ final class StreamSession {
 				DispatchQueue.main.asyncAfter(deadline: .now() + pow(2, Double(attempt - 1)), execute: work)
 			} else {
 				reconnectAttempt = 0
-				state = .ended(error: wasError ? message : nil)
+				if console.psnDeviceUID != nil {
+                    state = .ended(error: "PSN disconnected [\(code)]: \(message ?? "No details")")
+                } else {
+                    state = .ended(error: wasError ? message : nil)
+                }
 			}
 		default:
 			break

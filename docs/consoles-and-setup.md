@@ -44,7 +44,9 @@ Open a console's settings (swipe left › **Settings**, or long-press › **Cons
 
 ## Playing away from home
 
-iPlay5 doesn't use PSN's internet play. Instead, each console can have a **Remote address** in its console settings: your home's public IP or a dynamic DNS name.
+In the experimental PSN build, open **PSN Remote Play**, choose **Sign in to PSN** with the account on your PS5, then tap **Find PS5 consoles** and select your console. This path uses PSN to establish the connection without manual port forwarding.
+
+For a direct connection, you can also set a **Remote address** in each console's settings using your home's public IP or a dynamic DNS name.
 
 - When the console isn't found on the local network, Play and Wake use the remote address. The console list shows it with a globe icon, and the console's Ready/Standby status is checked over it too.
 - Your router must forward **TCP 9295** and **UDP 9295, 9296, 9297 and 9302** to the PS5. Give the PS5 a reserved local IP so the forwarding keeps pointing at it.

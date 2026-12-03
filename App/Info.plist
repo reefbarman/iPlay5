@@ -33,6 +33,8 @@
 	<true/>
 	<key>GCSupportsGameMode</key>
 	<true/>
+	<key>IPlay5SourceCommit</key>
+	<string>$(IPLAY5_SOURCE_COMMIT)</string>
 	<key>IPlay5SourceRef</key>
 	<string>$(IPLAY5_SOURCE_REF)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>

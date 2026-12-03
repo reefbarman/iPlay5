@@ -46,7 +46,7 @@ runs:
         git submodule update --init --depth 1 vendor/chiaki-ng vendor/mbedtls vendor/opus
         git -C vendor/mbedtls submodule update --init --depth 1 framework
         git -C vendor/chiaki-ng submodule update --init --depth 1 \
-          third-party/nanopb third-party/gf-complete third-party/jerasure
+          third-party/nanopb third-party/gf-complete third-party/jerasure third-party/curl
 
     - name: Build ChiakiKit
       if: steps.restore.outputs.cache-hit != 'true'

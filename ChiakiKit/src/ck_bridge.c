@@ -3,6 +3,7 @@
 // Implementation of ck_bridge.h on top of chiaki-ng's lib.
 
 #include "ck_bridge.h"
+#include "psn_trace.h"
 
 #include <chiaki/common.h>
 #include <chiaki/controller.h>
@@ -14,6 +15,7 @@
 #include <chiaki/orientation.h>
 #include <chiaki/regist.h>
 #include <chiaki/session.h>
+#include <chiaki/remote/holepunch.h>
 #include <chiaki/thread.h>
 
 #include <arpa/inet.h>
@@ -435,6 +437,7 @@ struct CKSession
 	ChiakiOpusDecoder opus;
 	CKSessionCallbacks cb;
 	char *host;
+	bool psn;
 	bool initialized;
 	bool started;
 
@@ -461,6 +464,8 @@ struct CKSession
 static void session_log_cb(ChiakiLogLevel level, const char *msg, void *user)
 {
 	CKSession *s = user;
+	if(s->psn && strncmp(msg, PSN_TRACE_PREFIX, sizeof(PSN_TRACE_PREFIX) - 1) != 0)
+		return;
 	if(s->cb.on_log)
 		s->cb.on_log(s->cb.user, (int)level, msg);
 }
@@ -504,9 +509,18 @@ static void event_cb(ChiakiEvent *event, void *user)
 			pthread_mutex_unlock(&s->mic_mutex);
 			if(!s->cb.on_event)
 				break;
+			const char *category = chiaki_quit_reason_string(event->quit.reason);
+			if(s->psn && event->quit.reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_CRASH)
+				category = "Console rejected the session request (0x80108b15)";
+			const char *detail = s->psn ? NULL : event->quit.reason_str;
+			if(s->psn && event->quit.reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN
+					&& s->session.stream_connection.startup_stage)
+			{
+				category = s->session.stream_connection.startup_stage;
+				detail = chiaki_error_string(s->session.stream_connection.startup_result);
+			}
 			char msg[512];
-			snprintf(msg, sizeof(msg), "%s%s%s", chiaki_quit_reason_string(event->quit.reason),
-				event->quit.reason_str ? ": " : "", event->quit.reason_str ? event->quit.reason_str : "");
+			snprintf(msg, sizeof(msg), "%s%s%s", category, detail ? ": " : "", detail ? detail : "");
 			s->cb.on_event(s->cb.user, CK_EVENT_QUIT, (int)event->quit.reason, msg);
 			break;
 		}
@@ -617,15 +631,184 @@ static void haptics_cb(uint8_t *buf, size_t buf_size, void *user)
 }
 
 
-CKSession *ck_session_create(const CKSessionConfig *config, const CKSessionCallbacks *callbacks)
+
+// ------------------------------------------------------------ PSN discovery
+
+bool ck_psn_available(void)
 {
-	if(!config || !config->host || !callbacks)
+#ifdef IPLAY5_PSN_ENABLED
+    return true;
+#else
+    return false;
+#endif
+}
+
+int ck_psn_list_devices(
+    const char *token,
+    bool ps5,
+    CKPSNDeviceCallback callback,
+    void *user)
+{
+#ifdef IPLAY5_PSN_ENABLED
+    if(!token || !token[0] || !callback)
+        return CHIAKI_ERR_INVALID_DATA;
+
+    ChiakiHolepunchDeviceInfo *devices = NULL;
+    size_t count = 0;
+    ChiakiLog quiet_log;
+    chiaki_log_init(&quiet_log, 0, NULL, NULL);
+
+    ChiakiErrorCode err = chiaki_holepunch_list_devices(
+        token,
+        ps5 ? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5
+            : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4,
+        &devices,
+        &count,
+        &quiet_log);
+
+    if(err == CHIAKI_ERR_SUCCESS)
+    {
+        for(size_t i = 0; i < count; i++)
+        {
+            char uid[65];
+            char name[33];
+
+            memcpy(name, devices[i].device_name, 32);
+            name[32] = 0;
+
+            for(size_t j = 0; j < 32; j++)
+                snprintf(uid + j * 2, 3, "%02x",
+                    (unsigned int)devices[i].device_uid[j]);
+
+            uid[64] = 0;
+
+            callback(user, name, uid, ps5,
+                devices[i].remoteplay_enabled);
+        }
+    }
+
+    if(devices)
+        chiaki_holepunch_free_device_list(&devices);
+
+    return (int)err;
+#else
+    (void)token;
+    (void)ps5;
+    (void)callback;
+    (void)user;
+    return CHIAKI_ERR_UNKNOWN;
+#endif
+}
+
+struct CKPSNCancellation
+{
+	pthread_mutex_t mutex;
+	bool canceled;
+	ChiakiHolepunchSession holepunch;
+};
+
+CKPSNCancellation *ck_psn_cancellation_create(void)
+{
+	CKPSNCancellation *cancel = calloc(1, sizeof(*cancel));
+	if(cancel && pthread_mutex_init(&cancel->mutex, NULL) != 0)
+	{
+		free(cancel);
+		return NULL;
+	}
+	return cancel;
+}
+
+void ck_psn_cancellation_request(CKPSNCancellation *cancel)
+{
+	if(!cancel)
+		return;
+	pthread_mutex_lock(&cancel->mutex);
+	if(!cancel->canceled)
+	{
+		cancel->canceled = true;
+		if(cancel->holepunch)
+			chiaki_holepunch_main_thread_cancel(cancel->holepunch, true);
+	}
+	pthread_mutex_unlock(&cancel->mutex);
+}
+
+void ck_psn_cancellation_destroy(CKPSNCancellation *cancel)
+{
+	if(!cancel)
+		return;
+	pthread_mutex_destroy(&cancel->mutex);
+	free(cancel);
+}
+
+#ifdef IPLAY5_PSN_ENABLED
+static bool ck_psn_is_canceled(CKPSNCancellation *cancel)
+{
+	pthread_mutex_lock(&cancel->mutex);
+	bool canceled = cancel->canceled;
+	pthread_mutex_unlock(&cancel->mutex);
+	return canceled;
+}
+
+static ChiakiErrorCode ck_psn_negotiate(ChiakiHolepunchSession holepunch, ChiakiLog *log,
+		const uint8_t *console_uid, bool ps5, CKPSNCancellation *cancel)
+{
+	ChiakiHolepunchConsoleType console_type = ps5
+		? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4;
+#define PSN_STEP(name, call) do { \
+	if(ck_psn_is_canceled(cancel)) \
+		return CHIAKI_ERR_CANCELED; \
+	uint64_t started = psn_trace_begin(log, name); \
+	ChiakiErrorCode result = (call); \
+	psn_trace_result(log, name, started, result); \
+	if(result != CHIAKI_ERR_SUCCESS) \
+		return result; \
+} while(0)
+	PSN_STEP("UPnP discovery", chiaki_holepunch_upnp_discover(holepunch));
+	PSN_STEP("PSN session creation", chiaki_holepunch_session_create(holepunch));
+	PSN_STEP("CTRL offer", holepunch_session_create_offer(holepunch));
+	PSN_STEP("PSN session start", chiaki_holepunch_session_start(holepunch, console_uid, console_type));
+	PSN_STEP("CTRL holepunch", chiaki_holepunch_session_punch_hole(holepunch, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL));
+#undef PSN_STEP
+
+	chiaki_socket_t *sock = chiaki_get_holepunch_sock(holepunch, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL);
+	struct sockaddr_storage peer;
+	socklen_t peer_size = sizeof(peer);
+	if(sock && getpeername(*sock, (struct sockaddr *)&peer, &peer_size) == 0)
+		PSN_TRACE(log, CHIAKI_LOG_INFO, "CTRL transport: %s",
+				peer.ss_family == AF_INET6 ? "IPv6" : peer.ss_family == AF_INET ? "IPv4" : "other");
+	bool random_allocation;
+	if(chiaki_holepunch_session_get_stun_allocation(holepunch, NULL, &random_allocation))
+		PSN_TRACE(log, CHIAKI_LOG_INFO, "STUN port allocation: %s",
+				random_allocation ? "random" : "predictable");
+	return CHIAKI_ERR_SUCCESS;
+}
+#endif
+
+static CKSession *ck_session_create_internal(
+    const CKSessionConfig *config,
+    const CKSessionCallbacks *callbacks,
+    const char *access_token,
+    const uint8_t *console_uid,
+    const uint8_t *account_id,
+    bool force_port_guessing,
+    CKPSNCancellation *cancel)
+{
+	if(!config || !callbacks || (!access_token && !config->host))
+        return NULL;
+
+    if(access_token && (!access_token[0] || !console_uid || !account_id || !cancel))
 		return NULL;
 	CKSession *s = calloc(1, sizeof(CKSession));
 	if(!s)
 		return NULL;
 	s->cb = *callbacks;
-	s->host = strdup(config->host);
+	s->psn = access_token != NULL;
+	s->host = strdup(config->host ? config->host : "");
+    if(!s->host)
+    {
+        free(s);
+        return NULL;
+    }
 	s->audio_channels = 2;
 	pthread_mutex_init(&s->state_mutex, NULL);
 	pthread_mutex_init(&s->audio_mutex, NULL);
@@ -634,7 +817,7 @@ CKSession *ck_session_create(const CKSessionConfig *config, const CKSessionCallb
 	chiaki_orientation_tracker_init(&s->orient);
 
 	uint32_t mask = CHIAKI_LOG_ALL;
-	if(!config->verbose_log)
+	if(s->psn || !config->verbose_log)
 		mask &= ~(CHIAKI_LOG_VERBOSE | CHIAKI_LOG_DEBUG);
 	chiaki_log_init(&s->log, mask, session_log_cb, s);
 
@@ -661,12 +844,53 @@ CKSession *ck_session_create(const CKSessionConfig *config, const CKSessionCallb
 	info.enable_takion_v20 = config->enable_takion_v20;
 	info.network_smoothing = config->network_smoothing;
 
-	if(chiaki_session_init(&s->session, &info, &s->log) != CHIAKI_ERR_SUCCESS)
-	{
-		free(s->host);
-		free(s);
-		return NULL;
-	}
+
+    if(access_token)
+    {
+#ifdef IPLAY5_PSN_ENABLED
+		uint64_t started = psn_trace_begin(&s->log, "Holepunch initialization");
+		ChiakiHolepunchSession hp = chiaki_holepunch_session_init(access_token, &s->log);
+		psn_trace_result(&s->log, "Holepunch initialization", started,
+				hp ? CHIAKI_ERR_SUCCESS : CHIAKI_ERR_MEMORY);
+		if(!hp)
+			goto create_failed;
+
+		pthread_mutex_lock(&cancel->mutex);
+		cancel->holepunch = hp;
+		pthread_mutex_unlock(&cancel->mutex);
+
+		chiaki_holepunch_session_force_port_guessing(hp, force_port_guessing);
+		PSN_TRACE(&s->log, CHIAKI_LOG_INFO, "Forced port guessing: %s", force_port_guessing ? "on" : "off");
+		ChiakiErrorCode err = ck_psn_negotiate(hp, &s->log, console_uid, config->ps5, cancel);
+
+		pthread_mutex_lock(&cancel->mutex);
+		cancel->holepunch = NULL;
+		if(cancel->canceled)
+			err = CHIAKI_ERR_CANCELED;
+		pthread_mutex_unlock(&cancel->mutex);
+		if(err != CHIAKI_ERR_SUCCESS)
+		{
+			PSN_TRACE(&s->log, CHIAKI_LOG_INFO, "PSN setup ended with result %d", (int)err);
+			chiaki_holepunch_session_fini(hp);
+			goto create_failed;
+		}
+
+		info.holepunch_session = hp;
+		memcpy(info.psn_account_id, account_id, CHIAKI_PSN_ACCOUNT_ID_SIZE);
+#else
+        goto create_failed;
+#endif
+    }
+
+    // Chiaki takes ownership of holepunch_session here.
+    // It also releases it if initialization fails.
+	uint64_t started = s->psn ? psn_trace_begin(&s->log, "Chiaki session initialization") : 0;
+	ChiakiErrorCode init_result = chiaki_session_init(&s->session, &info, &s->log);
+	if(s->psn)
+		psn_trace_result(&s->log, "Chiaki session initialization", started, init_result);
+	if(init_result != CHIAKI_ERR_SUCCESS)
+		goto create_failed;
+
 	s->initialized = true;
 
 	chiaki_opus_decoder_init(&s->opus, &s->log);
@@ -694,6 +918,39 @@ CKSession *ck_session_create(const CKSessionConfig *config, const CKSessionCallb
 	chiaki_session_set_video_sample_cb(&s->session, video_cb, s);
 	chiaki_session_set_event_cb(&s->session, event_cb, s);
 	return s;
+
+create_failed:
+    pthread_mutex_destroy(&s->state_mutex);
+    pthread_mutex_destroy(&s->audio_mutex);
+    pthread_mutex_destroy(&s->mic_mutex);
+    free(s->host);
+    free(s);
+    return NULL;
+}
+
+CKSession *ck_session_create(
+    const CKSessionConfig *config,
+    const CKSessionCallbacks *callbacks)
+{
+    return ck_session_create_internal(
+        config, callbacks, NULL, NULL, NULL, false, NULL);
+}
+
+CKSession *ck_session_create_psn(
+    const CKSessionConfig *config,
+    const CKSessionCallbacks *callbacks,
+    const char *access_token,
+    const uint8_t console_uid[32],
+    const uint8_t account_id[8],
+    bool force_port_guessing,
+    CKPSNCancellation *cancel)
+{
+    if(!access_token)
+        return NULL;
+
+    return ck_session_create_internal(
+        config, callbacks, access_token,
+        console_uid, account_id, force_port_guessing, cancel);
 }
 
 int ck_session_start(CKSession *s)

@@ -155,7 +155,7 @@ struct AddConsoleView: View {
 		} header: {
 			Text("PSN account")
 		} footer: {
-			Text("Signing in only looks up your account ID, which the PS5 needs to link. Your password and login aren't stored.")
+			Text("Sign in to link your PlayStation account and enable PSN Remote Play. Authentication tokens are stored securely in Keychain. Your password is not stored.")
 		}
 	}
 

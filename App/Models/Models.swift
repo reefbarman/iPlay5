@@ -19,6 +19,12 @@ struct Console: Codable, Identifiable, Hashable {
 	/// local network, e.g. a router with the Remote Play ports forwarded.
 	/// Discovery never touches this, unlike `host`.
 	var remoteHost: String?
+
+	/// Console identifier returned by PSN device discovery.
+	var psnDeviceUID: String?
+
+	/// PSN account associated with this console.
+	var psnAccountID: String?
 }
 
 extension Console {

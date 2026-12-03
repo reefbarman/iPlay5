@@ -25,7 +25,6 @@ struct DiagnosticsReport {
 
 	@MainActor
 	private static func summary(consoleCount: Int, settings: StreamSettings) -> String {
-		let info = Bundle.main.infoDictionary
 		let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
 		let screen = scene?.screen
 		let window = scene?.keyWindow?.bounds.size ?? .zero
@@ -34,7 +33,7 @@ struct DiagnosticsReport {
 
 		return """
 		== iPlay5 diagnostics ==
-		App: \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))
+		\(buildIdentification)
 		iOS: \(UIDevice.current.systemVersion)
 		Model: \(DeviceLayout.modelIdentifier)
 		Screen: \(size(screen?.bounds.size))pt, \(size(screen?.nativeBounds.size))px, scale \(screen?.scale ?? 0), native scale \(screen?.nativeScale ?? 0)
@@ -45,6 +44,14 @@ struct DiagnosticsReport {
 		Thermal state: \(ProcessInfo.processInfo.thermalState.rawValue), Low Power Mode: \(ProcessInfo.processInfo.isLowPowerModeEnabled)
 		Settings: \(settingsJSON)
 		"""
+	}
+
+	static var buildIdentification: String {
+		let bundle = Bundle.main
+		let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+		let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+		let commit = bundle.object(forInfoDictionaryKey: "IPlay5SourceCommit") as? String ?? "unknown"
+		return "iPlay5 \(version) (build \(build)) · commit \(commit)"
 	}
 
 	/// From the app's own copy of its log (AppLog): the system log can't be read back in
@@ -98,5 +105,36 @@ struct DiagnosticsReport {
 		case .landscapeRight: "landscape right"
 		default: "unknown"
 		}
+	}
+}
+
+/// The current attempt's log, limited to fixed messages and native PSN trace events.
+final class ConnectionTrace: @unchecked Sendable {
+	let isPSN: Bool
+	private let lock = NSLock()
+	private let started = ProcessInfo.processInfo.systemUptime
+	private var lines: [String] = []
+	private var lastFailure: String?
+
+	init(isPSN: Bool) {
+		self.isPSN = isPSN
+	}
+
+	func add(_ message: String, failed: Bool = false) {
+		lock.withLock {
+			let elapsed = ProcessInfo.processInfo.systemUptime - started
+			lines.append(String(format: "+%.3f s  %@", elapsed, message))
+			if failed { lastFailure = message }
+		}
+	}
+
+	func failure() -> String? {
+		lock.withLock { lastFailure }
+	}
+
+	func report() -> String {
+		let route = isPSN ? "PSN Remote Play" : "Direct Remote Play"
+		let timeline = lock.withLock { lines.joined(separator: "\n") }
+		return "\(DiagnosticsReport.buildIdentification)\n\(route)\n\n\(timeline)\n"
 	}
 }

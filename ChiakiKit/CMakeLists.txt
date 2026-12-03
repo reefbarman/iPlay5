@@ -1,4 +1,4 @@
-# iOS build of chiaki-ng's core library (local-network play only).
+# iOS build of chiaki-ng's core library.
 #
 # Builds chiaki-ng lib + jerasure/gf-complete + nanopb + mbedtls 3.6 LTS + opus as
 # static libraries for one Apple platform slice. scripts/build-chiaki.sh merges
@@ -8,8 +8,8 @@
 # - mbedtls instead of OpenSSL (upstream's Switch code path). chiaki's mbedtls
 #   code targets 2.x, so shim/mbedtls_compat.h is force-included to build it
 #   against 3.6 without patching the submodule.
-# - PSN internet play (remote/holepunch.c, aia*.c) is replaced by stubs, which
-#   removes curl, libevent, json-c and miniupnpc.
+# - IPLAY5_PSN_TRANSPORT compiles the PSN internet transport. Turning it off
+#   substitutes stubs and omits curl, libevent, json-c and miniupnpc.
 # - takion.pb.{c,h} are pre-generated in generated/ so protoc/python are not
 #   needed at build time. Regenerate them with nanopb's generator from
 #   vendor/chiaki-ng/lib/protobuf/takion.proto if a chiaki-ng bump changes it.
@@ -110,6 +110,55 @@ foreach(PATCH_FILE ${CHIAKI_PATCHES})
 	message(STATUS "Applied chiaki-ng patch ${PATCH_FILE}")
 endforeach()
 
+# PSN transport and its dependencies
+set(USE_LIBIDN2 OFF CACHE BOOL "" FORCE)
+option(IPLAY5_PSN_TRANSPORT "Build upstream PSN transport" ON)
+if(IPLAY5_PSN_TRANSPORT)
+    include(FetchContent)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+    set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
+    set(CURL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+    set(HTTP_ONLY ON CACHE BOOL "" FORCE)
+    set(ENABLE_WEBSOCKETS ON CACHE BOOL "" FORCE)
+    # Use Apple's trust store; never disable peer or hostname verification.
+    set(CURL_USE_SECTRANSP ON CACHE BOOL "" FORCE)
+    set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_LIBIDN2 OFF CACHE BOOL "" FORCE)
+    set(CURL_ZLIB OFF CACHE BOOL "" FORCE)
+    set(CURL_BROTLI OFF CACHE BOOL "" FORCE)
+    set(CURL_ZSTD OFF CACHE BOOL "" FORCE)
+    set(USE_NGHTTP2 OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${TP}/curl" psn-curl EXCLUDE_FROM_ALL)
+
+    set(EVENT__DISABLE_OPENSSL ON CACHE BOOL "" FORCE)
+    set(EVENT__DISABLE_TESTS ON CACHE BOOL "" FORCE)
+    set(EVENT__DISABLE_REGRESS ON CACHE BOOL "" FORCE)
+    set(EVENT__DISABLE_SAMPLES ON CACHE BOOL "" FORCE)
+    set(EVENT__LIBRARY_TYPE STATIC CACHE STRING "" FORCE)
+    FetchContent_Declare(psn_event GIT_REPOSITORY https://github.com/libevent/libevent.git GIT_TAG release-2.1.12-stable GIT_SHALLOW TRUE)
+    FetchContent_Declare(psn_json GIT_REPOSITORY https://github.com/json-c/json-c.git GIT_TAG json-c-0.18-20240915 GIT_SHALLOW TRUE)
+    set(BUILD_APPS OFF CACHE BOOL "" FORCE)
+    set(BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(psn_upnp GIT_REPOSITORY https://github.com/miniupnp/miniupnp.git GIT_TAG miniupnpc_2_3_0 GIT_SHALLOW TRUE SOURCE_SUBDIR miniupnpc)
+    set(UPNPC_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    set(UPNPC_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(UPNPC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(UPNPC_BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(psn_event psn_json psn_upnp)
+    # Upstream uses installed-style include paths.
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/psn-include/json-c" "${CMAKE_BINARY_DIR}/psn-include/miniupnpc")
+    file(GLOB JSON_HEADERS "${psn_json_SOURCE_DIR}/*.h" "${psn_json_BINARY_DIR}/*.h")
+    file(COPY ${JSON_HEADERS} DESTINATION "${CMAKE_BINARY_DIR}/psn-include/json-c")
+    file(GLOB UPNP_HEADERS "${psn_upnp_SOURCE_DIR}/miniupnpc/include/*.h" "${psn_upnp_SOURCE_DIR}/miniupnpc/*.h")
+    file(COPY ${UPNP_HEADERS} DESTINATION "${CMAKE_BINARY_DIR}/psn-include/miniupnpc")
+    set(PSN_SOURCES "${CHIAKI_LIB}/src/remote/holepunch.c" "${CHIAKI_LIB}/src/aia.c")
+else()
+    set(PSN_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/remote_stubs.c")
+endif()
+
 # ------------------------------------------------------------------ chiaki lib
 set(L "${CHIAKI_LIB}/src")
 add_library(chiaki STATIC
@@ -125,7 +174,7 @@ add_library(chiaki STATIC
 	${L}/opusdecoder.c ${L}/opusencoder.c ${L}/orientation.c ${L}/bitstream.c
 	${L}/remote/rudp.c ${L}/remote/rudpsendbuffer.c
 	"${CMAKE_CURRENT_SOURCE_DIR}/generated/takion.pb.c"
-	"${CMAKE_CURRENT_SOURCE_DIR}/src/remote_stubs.c"
+	${PSN_SOURCES}
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/ck_bridge.c")
 
 target_include_directories(chiaki
@@ -142,3 +191,19 @@ target_compile_options(chiaki PRIVATE -Wall -Wno-unused-function -Wno-unused-var
 target_link_libraries(chiaki PUBLIC mbedtls mbedx509 mbedcrypto opus nanopb jerasure)
 
 add_custom_target(chiakikit_all ALL DEPENDS chiaki mbedtls mbedx509 mbedcrypto opus nanopb jerasure gf_complete)
+
+if(IPLAY5_PSN_TRANSPORT)
+    target_include_directories(chiaki BEFORE PRIVATE "${TP}/curl/include" "${CMAKE_BINARY_DIR}/psn-include")
+    if(TARGET libminiupnpc-static)
+        set(PSN_UPNP_TARGET libminiupnpc-static)
+    elseif(TARGET miniupnpc-static)
+        set(PSN_UPNP_TARGET miniupnpc-static)
+    else()
+        message(FATAL_ERROR "miniupnpc static target not found")
+    endif()
+    target_link_libraries(chiaki PUBLIC CURL::libcurl_static event_core json-c ${PSN_UPNP_TARGET})
+endif()
+
+if(IPLAY5_PSN_TRANSPORT)
+    target_compile_definitions(chiaki PRIVATE IPLAY5_PSN_ENABLED=1)
+endif()

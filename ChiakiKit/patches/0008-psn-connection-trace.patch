@@ -1,0 +1,415 @@
+--- a/src/ctrl.c
++++ b/src/ctrl.c
+@@ -7,6 +7,7 @@
+ #include <chiaki/time.h>
+ 
+ #include "utils.h"
++#include "psn_trace.h"
+ 
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1217,7 +1218,9 @@
+ 	{
+ 		CHIAKI_LOGI(session->log, "CTRL - Starting RUDP session");
+ 		RudpMessage message;
+-		ChiakiErrorCode err = chiaki_rudp_send_recv(session->rudp, &message, NULL, 0, 0, INIT_REQUEST, INIT_RESPONSE, 8, 3);
++		uint64_t started = psn_trace_begin(session->log, "CTRL RUDP INIT");
++		err = chiaki_rudp_send_recv(session->rudp, &message, NULL, 0, 0, INIT_REQUEST, INIT_RESPONSE, 8, 3);
++		psn_trace_result(session->log, "CTRL RUDP INIT", started, err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+ 			CHIAKI_LOGE(session->log, "CTRL - Failed to init rudp");
+@@ -1227,7 +1230,9 @@
+ 		uint8_t init_response[init_response_size];
+ 		memcpy(init_response, message.data + 8, init_response_size);
+ 		chiaki_rudp_message_pointers_free(&message);
++		started = psn_trace_begin(session->log, "CTRL RUDP COOKIE");
+ 		err = chiaki_rudp_send_recv(session->rudp, &message, init_response, init_response_size, 0, COOKIE_REQUEST, COOKIE_RESPONSE, 2, 3);
++		psn_trace_result(session->log, "CTRL RUDP COOKIE", started, err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+ 			CHIAKI_LOGE(session->log, "CTRL - Failed to pass rudp cookie");
+@@ -1383,7 +1388,9 @@
+ 	{
+ 		if(session->rudp)
+ 		{
++			uint64_t started = psn_trace_begin(session->log, "CTRL HTTP exchange");
+ 			err = chiaki_send_recv_http_header_psn(session->rudp, session->log, &remote_counter, send_buf, request_len, buf, sizeof(buf), &header_size, &received_size);
++			psn_trace_result(session->log, "CTRL HTTP exchange", started, err);
+ 		}
+ 		else
+ 		{
+@@ -1467,6 +1474,19 @@
+ 
+ 	CtrlResponse response;
+ 	parse_ctrl_response(&response, &http_response);
++	if(session->rudp)
++	{
++		uint32_t reason = 0;
++		for(ChiakiHttpHeader *header = http_response.headers; header; header = header->next)
++		{
++			if(strcasecmp(header->key, "RP-Application-Reason") == 0)
++			{
++				reason = (uint32_t)strtoul(header->value, NULL, 16);
++				break;
++			}
++		}
++		psn_trace_http(session->log, "CTRL", http_response.code, reason);
++	}
+ 	if(!response.success)
+ 	{
+ 		CHIAKI_LOGE(session->log, "Ctrl http response was not successful. HTTP code was %d", http_response.code);
+--- a/src/regist.c
++++ b/src/regist.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+ 
+ #include "utils.h"
++#include "psn_trace.h"
+ 
+ #include <chiaki/regist.h>
+ #include <chiaki/rpcrypt.h>
+@@ -281,7 +282,9 @@
+ 	{
+ 		CHIAKI_LOGI(regist->log, "REGIST - Starting RUDP session");
+ 		RudpMessage message;
++		uint64_t started = psn_trace_begin(regist->log, "Registration RUDP INIT");
+ 		err = chiaki_rudp_send_recv(regist->info.rudp, &message, NULL, 0, 0, INIT_REQUEST, INIT_RESPONSE, 8, 3);
++		psn_trace_result(regist->log, "Registration RUDP INIT", started, err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+ 			CHIAKI_LOGE(regist->log, "REGIST - Failed to init rudp");
+@@ -291,7 +294,9 @@
+ 		uint8_t init_response[init_response_size];
+ 		memcpy(init_response, message.data + 8, init_response_size);
+ 		chiaki_rudp_message_pointers_free(&message);
++		started = psn_trace_begin(regist->log, "Registration RUDP COOKIE");
+ 		err = chiaki_rudp_send_recv(regist->info.rudp, &message, init_response, init_response_size, 0, COOKIE_REQUEST, COOKIE_RESPONSE, 2, 3);
++		psn_trace_result(regist->log, "Registration RUDP COOKIE", started, err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+ 			CHIAKI_LOGE(regist->log, "REGIST - Failed to pass rudp cookie");
+@@ -687,7 +692,9 @@
+ 	ChiakiErrorCode err;
+ 	if(regist->info.holepunch_info)
+ 	{
++		uint64_t started = psn_trace_begin(regist->log, "Registration HTTP exchange");
+ 		err = chiaki_send_recv_http_header_psn(regist->info.rudp, regist->log, &remote_counter, send_buf, send_buf_size, (char *)buf, sizeof(buf), &header_size, &buf_filled_size);
++		psn_trace_result(regist->log, "Registration HTTP exchange", started, err);
+ 		free(send_buf);
+ 	}
+ 	else
+@@ -703,7 +710,9 @@
+ 	if(regist->info.holepunch_info)
+ 	{
+ 		RudpMessage message;
++		uint64_t finish_started = psn_trace_begin(regist->log, "Registration RUDP ACK/FINISH");
+ 		err = chiaki_rudp_send_recv(regist->info.rudp, &message, NULL, 0, remote_counter, ACK, FINISH, 0, 3);
++		psn_trace_result(regist->log, "Registration RUDP ACK/FINISH", finish_started, err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 			CHIAKI_LOGW(regist->log, "REGIST - Failed to finish rudp, continuing...");
+ 		else
+@@ -721,19 +730,23 @@
+ 		return err;
+ 	}
+ 
++	uint32_t reason = 0;
++	for(ChiakiHttpHeader *header = http_response.headers; header; header = header->next)
++	{
++		if(strcasecmp(header->key, "RP-Application-Reason") == 0)
++		{
++			reason = (uint32_t)strtoul(header->value, NULL, 16);
++			break;
++		}
++	}
++	if(regist->info.rudp)
++		psn_trace_http(regist->log, "Registration", http_response.code, reason);
+ 	if(http_response.code != 200)
+ 	{
+ 		CHIAKI_LOGE(regist->log, "Regist received HTTP code %d", http_response.code);
+ 
+-		for(ChiakiHttpHeader *header=http_response.headers; header; header=header->next)
+-		{
+-			if(strcmp(header->key, "RP-Application-Reason") == 0)
+-			{
+-				uint32_t reason = strtoul(header->value, NULL, 0x10);
+-				CHIAKI_LOGE(regist->log, "Reported Application Reason: %#x (%s)", (unsigned int)reason, chiaki_rp_application_reason_string(reason));
+-				break;
+-			}
+-		}
++		if(reason)
++			CHIAKI_LOGE(regist->log, "Reported Application Reason: %#x (%s)", (unsigned int)reason, chiaki_rp_application_reason_string(reason));
+ 
+ 		chiaki_http_response_fini(&http_response);
+ 		return CHIAKI_ERR_UNKNOWN;
+@@ -823,6 +836,9 @@
+ 	chiaki_log_hexdump(regist->log, CHIAKI_LOG_VERBOSE, payload, payload_size);
+ 
+ 	err = regist_parse_response_payload(regist, host, (char *)payload, payload_size);
++	if(regist->info.rudp)
++		PSN_TRACE(regist->log, CHIAKI_LOG_INFO, "Registration key validation: %s (%d)",
++				chiaki_error_string(err), (int)err);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		CHIAKI_LOGE(regist->log, "Regist failed to parse response payload");
+--- a/src/session.c
++++ b/src/session.c
+@@ -24,6 +24,7 @@
+ #endif
+ 
+ #include "utils.h"
++#include "psn_trace.h"
+ 
+ 
+ #define SESSION_PORT					9295
+@@ -452,7 +453,11 @@
+ 	if(session->holepunch_session)
+ 	{
+ 		chiaki_socket_t *rudp_sock = chiaki_get_holepunch_sock(session->holepunch_session, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL);
+-		session->rudp = chiaki_rudp_init(rudp_sock, session->log);
++		uint64_t started = psn_trace_begin(session->log, "CTRL tunnel socket");
++		session->rudp = rudp_sock && !CHIAKI_SOCKET_IS_INVALID(*rudp_sock)
++			? chiaki_rudp_init(rudp_sock, session->log) : NULL;
++		psn_trace_result(session->log, "CTRL tunnel socket", started,
++				session->rudp ? CHIAKI_ERR_SUCCESS : CHIAKI_ERR_NETWORK);
+ 		if(!session->rudp)
+ 		{
+ 			CHIAKI_LOGE(session->log, "Initializing rudp failed");
+@@ -463,6 +468,7 @@
+ 	// PSN Connection
+ 	if(session->rudp)
+ 	{
++		uint64_t registration_started = psn_trace_begin(session->log, "Remote registration");
+ 		ChiakiRegist regist;
+ 		ChiakiRegistInfo info;
+ 		ChiakiHolepunchRegistInfo hinfo = chiaki_get_regist_info(session->holepunch_session);
+@@ -480,12 +486,12 @@
+ 
+ 		if(regist_err != CHIAKI_ERR_SUCCESS)
+ 		{
+-			CHIAKI_LOGE(session->log, "PSN registration initialization failed");
++			psn_trace_result(session->log, "Remote registration worker", registration_started, regist_err);
+ 			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+ 			QUIT(quit);
+ 		}
+ 
+-		chiaki_cond_timedwait_pred(
++		regist_err = chiaki_cond_timedwait_pred(
+ 			&session->state_cond,
+ 			&session->state_mutex,
+ 			30000,
+@@ -499,13 +505,16 @@
+ 
+ 		if(!session->psn_regist_succeeded)
+ 		{
+-			CHIAKI_LOGE(session->log, "PSN registration did not complete");
++			psn_trace_result(session->log, "Remote registration", registration_started,
++					regist_err == CHIAKI_ERR_SUCCESS ? CHIAKI_ERR_INVALID_RESPONSE : regist_err);
+ 			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+ 			QUIT(quit);
+ 		}
+ 
+ 		CHECK_STOP(quit);
+-		CHIAKI_LOGI(session->log, "PSN registration verified successfully");
++		psn_trace_result(session->log, "Remote registration", registration_started, CHIAKI_ERR_SUCCESS);
++		PSN_TRACE(session->log, CHIAKI_LOG_INFO, "Verified registration key (%zu bytes) and RP-Key (%u bytes)",
++				session->connect_info.psn_regist_key_size, (unsigned int)sizeof(session->connect_info.morning));
+ 	}
+ 	if(session->auto_regist)
+ 	{
+@@ -539,6 +548,8 @@
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 		QUIT(quit);
+ 
++	if(session->rudp)
++		PSN_TRACE(session->log, CHIAKI_LOG_INFO, "Session request accepted; nonce validated");
+ 	CHIAKI_LOGI(session->log, "Session request successful");
+ 
+ 	chiaki_rpcrypt_init_auth(&session->rpcrypt, session->target, session->nonce, session->connect_info.morning);
+@@ -548,13 +559,22 @@
+ 
+ 	CHIAKI_LOGI(session->log, "Starting ctrl");
+ 
++	uint64_t ctrl_started = session->rudp ? psn_trace_begin(session->log, "CTRL startup") : 0;
+ 	err = chiaki_ctrl_start(&session->ctrl);
+ 	if(err != CHIAKI_ERR_SUCCESS)
++	{
++		if(session->rudp)
++			psn_trace_result(session->log, "CTRL startup", ctrl_started, err);
++		session->quit_reason = CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED;
+ 		QUIT(quit);
++	}
+ 
+ 	err = chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, SESSION_EXPECT_CTRL_START_MS, session_check_state_pred_ctrl_start, session);
+ 	CHECK_STOP(quit_ctrl);
+ 
++	if(session->rudp)
++		psn_trace_result(session->log, "CTRL startup", ctrl_started,
++				session->ctrl_failed ? CHIAKI_ERR_NETWORK : err);
+ 	if(session->ctrl_failed)
+ 	{
+ 		CHIAKI_LOGE(session->log, "Ctrl has failed while waiting for ctrl startup");
+@@ -597,21 +617,31 @@
+ 	chiaki_socket_t *data_sock = NULL;
+ 	if(session->rudp)
+ 	{
+-		ChiakiErrorCode err = holepunch_session_create_offer(session->holepunch_session);
+-		if (err != CHIAKI_ERR_SUCCESS)
+-		{
+-			CHIAKI_LOGE(session->log, "!! Failed to create offer msg for data connection");
+-			CHECK_STOP(quit_ctrl);
++		uint64_t started = psn_trace_begin(session->log, "DATA offer");
++		chiaki_mutex_unlock(&session->state_mutex);
++		err = holepunch_session_create_offer(session->holepunch_session);
++		chiaki_mutex_lock(&session->state_mutex);
++		psn_trace_result(session->log, "DATA offer", started, err);
++		CHECK_STOP(quit_ctrl);
++		if(err != CHIAKI_ERR_SUCCESS)
++		{
++			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
++			QUIT(quit_ctrl);
+ 		}
+ 		CHIAKI_LOGI(session->log, "Punching hole for data connection");
+ 		ChiakiEvent event_start = { 0 };
+ 		event_start.type = CHIAKI_EVENT_HOLEPUNCH;
+ 		event_start.data_holepunch.finished = false;
+ 		chiaki_session_send_event(session, &event_start);
++		started = psn_trace_begin(session->log, "DATA holepunch");
++		chiaki_mutex_unlock(&session->state_mutex);
+ 		err = chiaki_holepunch_session_punch_hole(session->holepunch_session, CHIAKI_HOLEPUNCH_PORT_TYPE_DATA);
+-		if (err != CHIAKI_ERR_SUCCESS)
+-		{
+-			CHIAKI_LOGE(session->log, "!! Failed to punch hole for data connection.");
++		chiaki_mutex_lock(&session->state_mutex);
++		psn_trace_result(session->log, "DATA holepunch", started, err);
++		CHECK_STOP(quit_ctrl);
++		if(err != CHIAKI_ERR_SUCCESS)
++		{
++			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+ 			QUIT(quit_ctrl);
+ 		}
+ 		CHIAKI_LOGI(session->log, ">> Punched hole for data connection!");
+@@ -630,6 +660,8 @@
+ 		chiaki_mutex_unlock(&session->state_mutex);
+ 		err = ctrl_message_set_fallback_session_id(&session->ctrl);
+ 		chiaki_mutex_lock(&session->state_mutex);
++		if(session->rudp)
++			PSN_TRACE(session->log, CHIAKI_LOG_INFO, "CTRL session ID fallback result=%d", (int)err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 			goto ctrl_failed;
+ 		ctrl_enable_features(&session->ctrl);
+@@ -652,7 +684,10 @@
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 		QUIT(quit_ctrl);
+ 
++	uint64_t senkusha_started = session->rudp ? psn_trace_begin(session->log, "DATA path measurement") : 0;
+ 	err = chiaki_senkusha_run(&senkusha, &session->mtu_in, &session->mtu_out, &session->rtt_us, data_sock);
++	if(session->rudp)
++		psn_trace_result(session->log, "DATA path measurement", senkusha_started, err);
+ 	chiaki_senkusha_fini(&senkusha);
+ 	CHECK_STOP(quit_ctrl);
+ 	if(session->ctrl_failed)
+@@ -677,13 +712,17 @@
+ 	if(session->rudp)
+ 	{
+ 		ChiakiErrorCode err;
++		uint64_t started = psn_trace_begin(session->log, "Switch to stream");
+ 		err = chiaki_rudp_send_switch_to_stream_connection_message(session->rudp);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+-			CHIAKI_LOGE(session->log, "Failed to send switch to stream connection message");
++			psn_trace_result(session->log, "Switch to stream send", started, err);
+ 			QUIT(quit_ctrl);
+ 		}
+ 		err = chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, SESSION_EXPECT_TIMEOUT_MS, session_check_state_pred_stream_connection_switch, session);
++		psn_trace_result(session->log, "Switch to stream ACK", started,
++				err == CHIAKI_ERR_SUCCESS && !session->stream_connection_switch_received
++					? CHIAKI_ERR_INVALID_RESPONSE : err);
+ 		if(!session->stream_connection_switch_received)
+ 		{
+ 			CHIAKI_LOGE(session->log, "Failed to receive switch to stream connection ack!");
+@@ -708,7 +747,10 @@
+ 	}
+ 
+ 	chiaki_mutex_unlock(&session->state_mutex);
++	uint64_t stream_started = session->rudp ? psn_trace_begin(session->log, "Stream") : 0;
+ 	err = chiaki_stream_connection_run(&session->stream_connection, data_sock);
++	if(session->rudp)
++		psn_trace_result(session->log, "Stream", stream_started, err);
+ 	chiaki_mutex_lock(&session->state_mutex);
+ 	if(err == CHIAKI_ERR_DISCONNECTED)
+ 	{
+@@ -768,11 +810,11 @@
+ 
+ 	for(ChiakiHttpHeader *header=http_response->headers; header; header=header->next)
+ 	{
+-		if(strcmp(header->key, "RP-Nonce") == 0)
++		if(strcasecmp(header->key, "RP-Nonce") == 0)
+ 			response->nonce = header->value;
+ 		else if(strcasecmp(header->key, "RP-Version") == 0)
+ 			response->rp_version = header->value;
+-		else if(strcmp(header->key, "RP-Application-Reason") == 0)
++		else if(strcasecmp(header->key, "RP-Application-Reason") == 0)
+ 			response->error_code = (uint32_t)strtoul(header->value, NULL, 0x10);
+ 	}
+ 
+@@ -794,7 +836,9 @@
+ 	{
+ 		CHIAKI_LOGI(session->log, "SESSION START THREAD - Starting RUDP session");
+ 		RudpMessage message;
++		uint64_t started = psn_trace_begin(session->log, "Session request RUDP INIT");
+ 		ChiakiErrorCode err = chiaki_rudp_send_recv(session->rudp, &message, NULL, 0, 0, INIT_REQUEST, INIT_RESPONSE, 8, 3);
++		psn_trace_result(session->log, "Session request RUDP INIT", started, err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+ 			CHIAKI_LOGE(session->log, "SESSION START THREAD - Failed to init rudp");
+@@ -804,7 +848,9 @@
+ 		uint8_t init_response[init_response_size];
+ 		memcpy(init_response, message.data + 8, init_response_size);
+ 		chiaki_rudp_message_pointers_free(&message);
++		started = psn_trace_begin(session->log, "Session request RUDP COOKIE");
+ 		err = chiaki_rudp_send_recv(session->rudp, &message, init_response, init_response_size, 0, COOKIE_REQUEST, COOKIE_RESPONSE, 2, 3);
++		psn_trace_result(session->log, "Session request RUDP COOKIE", started, err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+ 			CHIAKI_LOGE(session->log, "SESSION START THREAD - Failed to pass rudp cookie");
+@@ -1003,7 +1049,11 @@
+ 	size_t received_size;
+ 	chiaki_mutex_unlock(&session->state_mutex);
+ 	if(session->rudp)
++	{
++		uint64_t started = psn_trace_begin(session->log, "Session request HTTP exchange");
+ 		err = chiaki_send_recv_http_header_psn(session->rudp, session->log, &remote_counter, send_buf, request_len, buf, sizeof(buf), &header_size, &received_size);
++		psn_trace_result(session->log, "Session request HTTP exchange", started, err);
++	}
+ 	else
+ 		err = chiaki_recv_http_header(session_sock, buf, sizeof(buf), &header_size, &received_size, &session->stop_pipe, SESSION_EXPECT_TIMEOUT_MS);
+ 	ChiakiErrorCode mutex_err = chiaki_mutex_lock(&session->state_mutex);
+@@ -1029,7 +1079,9 @@
+ 	if(session->rudp)
+ 	{
+ 		RudpMessage message;
++		uint64_t finish_started = psn_trace_begin(session->log, "Session request RUDP ACK/FINISH");
+ 		err = chiaki_rudp_send_recv(session->rudp, &message, NULL, 0, remote_counter, ACK, FINISH, 0, 3);
++		psn_trace_result(session->log, "Session request RUDP ACK/FINISH", finish_started, err);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 			CHIAKI_LOGW(session->log, "SESSION START THREAD - Failed to finish rudp, continuing...");
+ 		else
+@@ -1055,6 +1107,8 @@
+ 
+ 	SessionResponse response;
+ 	parse_session_response(&response, &http_response);
++	if(session->rudp)
++		psn_trace_http(session->log, "Session request", http_response.code, response.error_code);
+ 
+ 	ChiakiErrorCode r = CHIAKI_ERR_UNKNOWN;
+ 	if(response.success)
+@@ -1064,6 +1118,8 @@
+ 		if(err != CHIAKI_ERR_SUCCESS || nonce_len != CHIAKI_RPCRYPT_KEY_SIZE)
+ 		{
+ 			CHIAKI_LOGE(session->log, "Nonce invalid");
++			if(session->rudp)
++				PSN_TRACE(session->log, CHIAKI_LOG_ERROR, "Session request returned an invalid nonce");
+ 			response.success = false;
+ 			session->quit_reason = CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN;
+ 		}

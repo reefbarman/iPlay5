@@ -1,0 +1,218 @@
+--- a/src/remote/stun.h
++++ b/src/remote/stun.h
+@@ -17,6 +17,7 @@
+ #include <chiaki/seqnum.h>
+ #include <chiaki/sock.h>
+ #include <chiaki/random.h>
++#include "psn_trace.h"
+ 
+ #define STUN_REPLY_TIMEOUT_SEC 5
+ 
+@@ -51,6 +52,39 @@
+ };
+ 
+ static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *server, char *address, uint16_t *port, chiaki_socket_t *sock, bool ipv4);
++
++// Filter only our WAN mappings. The separate LOCAL candidate may be private.
++static bool psn_external_ipv4(const char *address)
++{
++    uint8_t octets[4];
++    if (inet_pton(AF_INET, address, octets) != 1)
++        return false;
++    switch (octets[0])
++    {
++        case 0:
++        case 10:
++        case 127:
++            return false;
++        case 100: // Shared address space, 100.64.0.0/10
++            return octets[1] < 64 || octets[1] > 127;
++        case 169:
++            return octets[1] != 254;
++        case 172:
++            return octets[1] < 16 || octets[1] > 31;
++        case 192:
++            if (octets[1] == 0 && octets[2] == 0)
++                return octets[3] == 9 || octets[3] == 10;
++            return octets[1] != 168 && !(octets[1] == 0 && octets[2] == 2)
++                && !(octets[1] == 88 && octets[2] == 99);
++        case 198:
++            return octets[1] != 18 && octets[1] != 19
++                && !(octets[1] == 51 && octets[2] == 100);
++        case 203:
++            return octets[1] != 0 || octets[2] != 113;
++        default:
++            return octets[0] < 224;
++    }
++}
+ 
+ /**
+  * Get external address and port using STUN.
+@@ -577,10 +611,11 @@
+             CHIAKI_LOGE(log, "remote/stun.h: Received STUN response with invalid data");
+             return false;
+         }
++        const size_t next_attr = response_pos + 4 + (((size_t)attr_length + 3) & ~(size_t)3);
+         if (attr_type != STUN_ATTRIB_MAPPED_ADDRESS && attr_type != STUN_ATTRIB_XOR_MAPPED_ADDRESS)
+         {
+             // attribute values are padded to a multiple of 4 bytes
+-            response_pos += sizeof(attr_type) + sizeof(attr_length) + (((size_t)attr_length + 3) & ~(size_t)3);
++            response_pos = next_attr;
+             continue;
+         }
+ 
+@@ -591,51 +626,36 @@
+         }
+         bool xored = attr_type == STUN_ATTRIB_XOR_MAPPED_ADDRESS;
+         uint8_t family = binding_resp[response_pos + 5];
+-        if (family == STUN_MAPPED_ADDR_FAMILY_IPV4) {
+-            if (attr_length != 8) {
+-                 CHIAKI_LOGE(log, "remote/stun.h: Received STUN_MAPPED_ADDR_FAMILY_IPV4 with invalid data!");
+-                 CHIAKI_LOGE(log, "remote/stun.h: Expected atribute length: 8. Received attribute length %u", attr_length);
+-                 return false;
+-            }
+-            if (xored) {
+-                uint16_t xored_port = *(uint16_t*)(&binding_resp[response_pos + 6]) ^ (uint16_t)(htonl(STUN_MAGIC_COOKIE));
+-                *port = ntohs(xored_port);
+-                uint32_t xored_addr = *(uint32_t*)(&binding_resp[response_pos + 8]) ^ htonl(STUN_MAGIC_COOKIE);
+-                uint32_t addr = xored_addr;
+-                inet_ntop(AF_INET, &addr, address, INET_ADDRSTRLEN);
+-            } else {
+-                *port = ntohs(*(uint16_t*)(&binding_resp[response_pos + 6]));
+-                uint32_t addr = *(uint32_t*)(&binding_resp[response_pos + 8]);
+-                inet_ntop(AF_INET, &addr, address, INET_ADDRSTRLEN);
+-            }
+-        } else if (family == STUN_MAPPED_ADDR_FAMILY_IPV6) {
+-            if (attr_length != 20) {
+-                 CHIAKI_LOGE(log, "remote/stun.h: Received STUN_MAPPED_ADDR_FAMILY_IPV6 with invalid data!");
+-                 CHIAKI_LOGE(log, "remote/stun.h: Expected atribute length: 20. Received attribute length %"PRId16, attr_length);
+-                 return false;
+-            }
+-            if (xored) {
+-                uint16_t xored_port = *(uint16_t*)(&binding_resp[response_pos + 6]) ^ (uint16_t)(htonl(STUN_MAGIC_COOKIE));
+-                *port = ntohs(xored_port);
+-
+-                // XOR address with concat(STUN_MAGIC_COOKIE, transaction_id)
+-                // NOTE: RFC5389 says we need to convert from network to host
+-                // endianness here, but this seems to be misleading, see
+-                // https://stackoverflow.com/a/40325004
+-                uint8_t xored_addr[16];
+-                for (int i = 0; i < 16; i++) {
+-                    xored_addr[i] = binding_resp[response_pos + 8 + i] ^ binding_req[4 + i];
+-                }
+-                inet_ntop(AF_INET6, &xored_addr, address, INET6_ADDRSTRLEN);
+-            } else {
+-                *port = ntohs(*(uint16_t*)(&binding_resp[response_pos + 6]));
+-                inet_ntop(AF_INET6, &binding_resp[response_pos + 8], address, INET6_ADDRSTRLEN);
+-            }
+-        } else {
+-            CHIAKI_LOGE(log, "remote/stun.h: Received STUN response with invalid address family: %d", family);
++        if (family != (ipv4 ? STUN_MAPPED_ADDR_FAMILY_IPV4 : STUN_MAPPED_ADDR_FAMILY_IPV6))
++        {
++            response_pos = next_attr;
++            continue;
++        }
++        const size_t address_size = ipv4 ? 4 : 16;
++        if (attr_length != 4 + address_size)
+             return false;
+-        }
+-
++        uint16_t mapped_port;
++        memcpy(&mapped_port, binding_resp + response_pos + 6, sizeof(mapped_port));
++        mapped_port = ntohs(mapped_port);
++        if (xored)
++            mapped_port ^= (uint16_t)(STUN_MAGIC_COOKIE >> 16);
++        uint8_t raw_address[16];
++        memcpy(raw_address, binding_resp + response_pos + 8, address_size);
++        if (xored)
++            for (size_t i = 0; i < address_size; i++)
++                raw_address[i] ^= binding_req[4 + i];
++        char mapped_address[INET6_ADDRSTRLEN];
++        if (!inet_ntop(ipv4 ? AF_INET : AF_INET6, raw_address, mapped_address, sizeof(mapped_address)))
++            return false;
++        if (mapped_port == 0 || (ipv4 && !psn_external_ipv4(mapped_address)))
++        {
++            PSN_TRACE(log, CHIAKI_LOG_WARNING, "Discarded unusable external STUN mapping");
++            response_pos = next_attr;
++            continue;
++        }
++        // A nonzero port is also the allocation sampler's indication of a valid sample.
++        memcpy(address, mapped_address, strlen(mapped_address) + 1);
++        *port = mapped_port;
+         return true;
+     }
+ 
+--- a/src/remote/holepunch.c
++++ b/src/remote/holepunch.c
+@@ -3902,6 +3902,11 @@
+     bool success = (res == UPNPCOMMAND_SUCCESS);
+     if(!success)
+         CHIAKI_LOGE(log, "UPNP error getting external IP Address: %s", strupnperror(res));
++    else if (!psn_external_ipv4(out))
++    {
++        PSN_TRACE(log, CHIAKI_LOG_WARNING, "Trying STUN after unusable UPnP WAN address");
++        return false;
++    }
+     return success;
+ }
+ 
+@@ -4121,9 +4126,13 @@
+     // Set up addresses for each candidate + extras (use sockaddr_storage and cast bc needs to be at least that big if we get ipv6)
+     struct sockaddr_storage addrs[num_candidates + EXTRA_CANDIDATE_ADDRESSES];
+     socklen_t lens[num_candidates + EXTRA_CANDIDATE_ADDRESSES];
++    memset(lens, 0, sizeof(lens));
+     Candidate candidates[num_candidates + EXTRA_CANDIDATE_ADDRESSES];
+     memcpy(candidates, candidates_received, num_candidates * sizeof(Candidate));
+     int responses_received[num_candidates + EXTRA_CANDIDATE_ADDRESSES];
++#if !defined(__SWITCH__) && !defined(__ANDROID__)
++    CandidateEventContext poll_ctx = {0};
++#endif
+ #ifdef __SWITCH__
+     // Use poll() on Switch — select() fails when FD numbers >= FD_SETSIZE (256)
+     struct pollfd *pollfds = NULL;
+@@ -4316,7 +4325,6 @@
+     bool connecting = false;
+     int retry_counter = 0;
+ #if !defined(__SWITCH__) && !defined(__ANDROID__)
+-    CandidateEventContext poll_ctx = {0};
+     size_t socket_slots = 0;
+     if (!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
+         socket_slots++;
+@@ -4383,6 +4391,10 @@
+     }
+ #endif
+ 
++    size_t datagrams_received = 0;
++    PSN_TRACE(session->log, CHIAKI_LOG_INFO,
++            "UDP candidate checks started (remote candidates=%zu, probe sockets=%d)",
++            num_candidates, socks_count);
+     while (!selected_candidate)
+     {
+         bool timed_out = false;
+@@ -4561,6 +4573,8 @@
+                     CHIAKI_LOGI(session->log, "check_candidates: Resending requests to all candidates TRY %d... waiting for 1st response", retry_counter);
+                     for (int i=0; i < num_candidates + extra_addresses_used; i++)
+                     {
++                        if (lens[i] == 0)
++                            continue;
+                         if(((struct sockaddr *)&addrs[i])->sa_family == AF_INET)
+                             sock = session->ipv4_sock;
+                         else if(((struct sockaddr *)&addrs[i])->sa_family == AF_INET6)
+@@ -4587,6 +4601,9 @@
+                     continue;
+                 }
+                 CHIAKI_LOGE(session->log, "check_candidates: Waiting for candidate responses timed out");
++                PSN_TRACE(session->log, CHIAKI_LOG_WARNING,
++                        "UDP candidate checks timed out (retries=%d, datagrams received=%zu, answered peer request=%s)",
++                        retry_counter, datagrams_received, responded ? "yes" : "no");
+                 err = CHIAKI_ERR_HOST_UNREACH;
+                 goto cleanup_sockets;
+             }
+@@ -4660,6 +4677,7 @@
+             free(recv_address);
+             continue;
+         }
++        datagrams_received++;
+         if(recv_address->sa_family == AF_INET)
+         {
+             if (!inet_ntop(AF_INET, &(((struct sockaddr_in *)recv_address)->sin_addr), recv_address_string, sizeof(recv_address_string)))

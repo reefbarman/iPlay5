@@ -1,0 +1,168 @@
+--- a/include/chiaki/remote/rudp.h
++++ b/include/chiaki/remote/rudp.h
+@@ -83,6 +83,7 @@
+  * @param rudp Pointer to the Rudp instance of which to reset the counter and header
+ */
+ CHIAKI_EXPORT void chiaki_rudp_reset_counter_header(ChiakiRudp rudp);
++CHIAKI_EXPORT uint16_t chiaki_rudp_get_local_counter(ChiakiRudp rudp);
+ CHIAKI_EXPORT void chiaki_rudp_stop(ChiakiRudp rudp);
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_init_message(
+@@ -140,6 +141,8 @@
+  * @return CHIAKI_ERR_SUCCESS on success, otherwise another error code
+ */
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_switch_to_stream_connection_message(ChiakiRudp rudp);
++/** Accept one CTRL switch acknowledgement after the explicit RUDP switch request. */
++CHIAKI_EXPORT bool chiaki_rudp_take_stream_switch_ack(ChiakiRudp rudp);
+ 
+ /**
+  * Sends a raw byte array over the Rudp socket
+--- a/src/remote/rudp.c
++++ b/src/remote/rudp.c
+@@ -19,6 +19,7 @@
+ {
+     uint16_t counter;
+     uint32_t header;
++    bool stream_switch_pending; // protected by counter_mutex
+     ChiakiMutex counter_mutex;
+     ChiakiStopPipe stop_pipe;
+     chiaki_socket_t sock;
+@@ -83,6 +84,7 @@
+ {
+     chiaki_mutex_lock(&rudp->counter_mutex);
+     rudp->counter = chiaki_random_32()%0x5E00 + 0x1FF;
++    rudp->stream_switch_pending = false;
+     chiaki_mutex_unlock(&rudp->counter_mutex);
+     rudp->header = chiaki_random_32() + 0x8000;
+ }
+@@ -187,7 +189,7 @@
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_ack_message(RudpInstance *rudp, uint16_t remote_counter)
+ {
+     RudpMessage message;
+-    uint16_t counter = rudp->counter;
++    uint16_t counter = chiaki_rudp_get_local_counter(rudp);
+     message.type = ACK;
+     message.subMessage = NULL;
+     message.data_size = 6;
+@@ -216,7 +218,7 @@
+ {
+     RudpMessage message;
+     uint16_t counter = get_then_increase_counter(rudp);
+-    uint16_t counter_ack = rudp->counter;
++    uint16_t counter_ack = (uint16_t)(counter + 1);
+     message.type = CTRL_MESSAGE;
+     message.subMessage = NULL;
+     message.data_size = 2 + ctrl_message_size;
+@@ -248,7 +250,7 @@
+ {
+     RudpMessage message;
+     uint16_t counter = get_then_increase_counter(rudp);
+-    uint16_t counter_ack = rudp->counter;
++    uint16_t counter_ack = (uint16_t)(counter + 1);
+     message.type = CTRL_MESSAGE;
+     message.subMessage = NULL;
+     message.data_size = 26;
+@@ -265,13 +267,22 @@
+     const size_t buf_size = 16;
+     uint8_t buf[buf_size];
+     const uint8_t before_buf[8] = { 0x00, 0x00, 0x00, 0x10, 0x00, 0x0D, 0x00, 0x00 };
+-    chiaki_random_bytes_crypt(buf, buf_size);
++    ChiakiErrorCode err = chiaki_random_bytes_crypt(buf, buf_size);
++    if(err != CHIAKI_ERR_SUCCESS)
++    {
++        free(serialized_msg);
++        return err;
++    }
+     *(chiaki_unaligned_uint16_t *)(data) = htons(counter);
+     memcpy(data + 2, before_buf, sizeof(before_buf));
+     memcpy(data + 10, buf, buf_size);
+     message.data = data;
+     rudp_message_serialize(&message, serialized_msg, &msg_size);
+-    ChiakiErrorCode err = chiaki_rudp_send_raw(rudp, serialized_msg, msg_size);
++    // The CTRL receiver may see the reply as soon as the datagram leaves this socket.
++    chiaki_mutex_lock(&rudp->counter_mutex);
++    err = chiaki_rudp_send_raw(rudp, serialized_msg, msg_size);
++    rudp->stream_switch_pending = err == CHIAKI_ERR_SUCCESS;
++    chiaki_mutex_unlock(&rudp->counter_mutex);
+     if(err != CHIAKI_ERR_SUCCESS)
+     {
+         free(serialized_msg);
+@@ -279,6 +290,15 @@
+     }
+     err = chiaki_rudp_send_buffer_push(&rudp->send_buffer, counter_ack, serialized_msg, msg_size);
+     return err;
++}
++
++CHIAKI_EXPORT bool chiaki_rudp_take_stream_switch_ack(RudpInstance *rudp)
++{
++    chiaki_mutex_lock(&rudp->counter_mutex);
++    bool pending = rudp->stream_switch_pending;
++    rudp->stream_switch_pending = false;
++    chiaki_mutex_unlock(&rudp->counter_mutex);
++    return pending;
+ }
+ 
+ /**
+@@ -376,7 +396,10 @@
+ 
+ CHIAKI_EXPORT uint16_t chiaki_rudp_get_local_counter(RudpInstance *rudp)
+ {
+-    return rudp->counter;
++    chiaki_mutex_lock(&rudp->counter_mutex);
++    uint16_t counter = rudp->counter;
++    chiaki_mutex_unlock(&rudp->counter_mutex);
++    return counter;
+ }
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_raw(RudpInstance *rudp, uint8_t *buf, size_t buf_size)
+--- a/src/ctrl.c
++++ b/src/ctrl.c
+@@ -901,6 +901,10 @@
+ 
+ CHIAKI_EXPORT void ctrl_enable_features(ChiakiCtrl *ctrl)
+ {
++	if(ctrl->session->rudp)
++		PSN_TRACE(ctrl->session->log, CHIAKI_LOG_INFO,
++				"CTRL features: DualSense=%s, text keyboard off for PSN",
++				ctrl->session->connect_info.enable_dualsense ? "on" : "off");
+ 	if(ctrl->session->connect_info.enable_dualsense)
+ 	{
+ 		CHIAKI_LOGI(ctrl->session->log, "Enabling DualSense features");
+@@ -909,7 +913,8 @@
+ 		const uint8_t connect[0x10] = { 0xa0, 0xab, 0x51, 0xbd, 0xd1, 0x7e, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00 };
+ 		ctrl_message_send(ctrl, 0x11, connect, 0x10);
+ 	}
+-	if(ctrl->session->connect_info.enable_keyboard)
++	// Over RUDP the same 0x0d/16-byte header requests the switch from probing to streaming.
++	if(ctrl->session->connect_info.enable_keyboard && !ctrl->session->rudp)
+ 	{
+ 		CHIAKI_LOGI(ctrl->session->log, "Enabling Keyboard");
+ 		// TODO: Signature ?!
+@@ -1003,12 +1008,7 @@
+ {
+ 	if(payload_size != 0)
+ 		CHIAKI_LOGW(ctrl->session->log, "Ctrl received Switch to Stream Connection Ack with non-empty payload");
+-	if(!ctrl->session->stream_connection_switch_received)
+-	{
+-		chiaki_session_set_stream_connection_switch_received(ctrl->session);
+-	}
+-	else
+-		CHIAKI_LOGI(ctrl->session->log, "Received an extra stream connection switch ACK, ignoring...");
++	chiaki_session_set_stream_connection_switch_received(ctrl->session);
+ }
+ 
+ static void ctrl_message_received_login_pin_req(ChiakiCtrl *ctrl, uint8_t *payload, size_t payload_size)
+--- a/src/session.c
++++ b/src/session.c
+@@ -376,6 +376,11 @@
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_set_stream_connection_switch_received(ChiakiSession *session)
+ {
++	if(session->rudp && !chiaki_rudp_take_stream_switch_ack(session->rudp))
++	{
++		PSN_TRACE(session->log, CHIAKI_LOG_WARNING, "Ignored switch ACK without a pending request");
++		return CHIAKI_ERR_SUCCESS;
++	}
+ 	ChiakiErrorCode err = chiaki_mutex_lock(&session->state_mutex);
+ 	assert(err == CHIAKI_ERR_SUCCESS);
+ 	session->stream_connection_switch_received = true;

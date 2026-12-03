@@ -1,5 +1,6 @@
 import GameController
 import SwiftUI
+import UIKit
 
 struct StreamView: View {
 	let console: Console
@@ -38,6 +39,7 @@ struct StreamView: View {
 	@State private var showFGButton = false
 	@State private var hideFGButton: Task<Void, Never>?
 	@State private var pin = ""
+	@State private var copiedConnectionLogs = false
 	@State private var phone = PhoneStatus()
 	@State private var showHeatWarning = false
 	/// iOS 27 keeps the controller's Home button unless the user lets apps have it
@@ -856,9 +858,20 @@ struct StreamView: View {
 				}
 				HStack {
 					Button { dismiss() } label: { gamepadLabel("Close", gamepad.cancelSymbol) }.buttonStyle(.bordered)
-					Button { session.reconnect() } label: { gamepadLabel("Reconnect", gamepad.confirmSymbol) }
+					Button {
+						copiedConnectionLogs = false
+						session.reconnect()
+					} label: { gamepadLabel("Reconnect", gamepad.confirmSymbol) }
 						.buttonStyle(.borderedProminent)
 				}
+				Button {
+					UIPasteboard.general.setItems([["public.utf8-plain-text": session.connectionLogText]], options: [.localOnly: true])
+					copiedConnectionLogs = true
+				} label: {
+					Label(copiedConnectionLogs ? "Connection Logs Copied" : "Copy Connection Logs",
+						  systemImage: copiedConnectionLogs ? "checkmark" : "doc.on.doc")
+				}
+				.buttonStyle(.bordered)
 			}
 			.padding(24)
 			.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))

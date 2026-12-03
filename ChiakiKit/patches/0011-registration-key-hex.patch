@@ -1,0 +1,31 @@
+--- a/src/utils.h
++++ b/src/utils.h
+@@ -210,7 +210,7 @@
+ 		return '0';
+ 	if(v < 0xa)
+ 		return '0' + v;
+-	return 'a' + v;
++	return 'a' + (v - 0xa);
+ }
+ 
+ static inline ChiakiErrorCode format_hex(char *hex_buf, size_t hex_buf_size, const uint8_t *buf, size_t buf_size)
+--- a/src/session.c
++++ b/src/session.c
+@@ -995,6 +995,17 @@
+ 	ChiakiErrorCode err = format_session_regist_key(regist_key_hex, sizeof(regist_key_hex),
+ 			session->connect_info.regist_key, sizeof(session->connect_info.regist_key),
+ 			session->holepunch_session != NULL, session->connect_info.psn_regist_key_size);
++	if(session->rudp && err == CHIAKI_ERR_SUCCESS)
++	{
++		uint8_t decoded[sizeof(session->connect_info.regist_key)];
++		size_t length = sizeof(decoded);
++		err = parse_hex(decoded, &length, regist_key_hex, strlen(regist_key_hex));
++		if(err == CHIAKI_ERR_SUCCESS && (length != session->connect_info.psn_regist_key_size
++				|| memcmp(decoded, session->connect_info.regist_key, length) != 0))
++			err = CHIAKI_ERR_INVALID_DATA;
++		PSN_TRACE(session->log, err == CHIAKI_ERR_SUCCESS ? CHIAKI_LOG_INFO : CHIAKI_LOG_ERROR,
++				"Session request key encoding %s", err == CHIAKI_ERR_SUCCESS ? "verified" : "failed");
++	}
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		if(!CHIAKI_SOCKET_IS_INVALID(session_sock))

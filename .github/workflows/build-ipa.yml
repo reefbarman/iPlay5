@@ -1,0 +1,35 @@
+name: Build iPlay5 IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - uses: ./.github/actions/chiakikit
+
+      - name: Install tools
+        run: |
+          brew install xcodegen
+          xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Build IPA
+        run: |
+          VERSION=0.14.6 BUILD_NUMBER=${{ github.run_number }} scripts/package-ipa.sh
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPlay5-IPA
+          path: build/iPlay5.ipa

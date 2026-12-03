@@ -1,0 +1,90 @@
+name: Build iPlay5 PSN IPA
+
+on:
+  push:
+    branches:
+      - psn-remote-play
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: psn-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/psn-remote-play'
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Fetch ChiakiKit sources
+        run: |
+          git submodule update --init --depth 1 vendor/chiaki-ng vendor/mbedtls vendor/opus
+          git -C vendor/mbedtls submodule update --init --depth 1 framework
+          git -C vendor/chiaki-ng submodule update --init --depth 1 \
+            third-party/nanopb third-party/gf-complete third-party/jerasure third-party/curl
+
+      - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install xcodegen openssl@3 json-c
+          command -v cmake >/dev/null && command -v ninja >/dev/null || brew install cmake ninja
+          xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Test PSN session start, registration, UDP discovery and media negotiation
+        run: JSON_C_ROOT="$(brew --prefix json-c)" OPENSSL_ROOT="$(brew --prefix openssl@3)" scripts/test-psn-native.sh
+
+      - name: Build PSN ChiakiKit
+        env:
+          SLICES: ios
+          IPLAY5_PSN_TRANSPORT: "ON"
+        run: |
+          scripts/build-chiaki.sh
+          nm -gU build/chiakikit/ios/libChiakiKit.a > build/psn-framework-symbols.txt
+          grep -E ' _chiaki_holepunch_session_punch_hole$' build/psn-framework-symbols.txt
+          grep -E ' _curl_ws_send$' build/psn-framework-symbols.txt
+
+      - name: Build IPA
+        env:
+          SOURCE_REF: psn-remote-play
+          VERSION: "0.14.6"
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: scripts/package-ipa.sh
+
+      - name: Verify PSN transport and revision in packaged app
+        run: |
+          ipa_check="$(mktemp -d)"
+          trap 'rm -rf "$ipa_check"' EXIT
+          unzip -q build/iPlay5.ipa -d "$ipa_check"
+          app="$ipa_check/Payload/iPlay5.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :IPlay5SourceCommit' "$app/Info.plist")" = "$GITHUB_SHA"
+          xcrun nm -U "$app/iPlay5" > "$ipa_check/symbols.txt"
+          grep -E ' _ck_session_create_psn$' "$ipa_check/symbols.txt"
+          grep -E ' _chiaki_holepunch_session_punch_hole$' "$ipa_check/symbols.txt"
+          grep -E ' _curl_ws_send$' "$ipa_check/symbols.txt"
+          strings "$app/iPlay5" > "$ipa_check/strings.txt"
+          grep -F 'PSN connection: %s HTTP=' "$ipa_check/strings.txt"
+          grep -F 'Session request key encoding %s' "$ipa_check/strings.txt"
+          grep -F 'UDP candidate checks timed out' "$ipa_check/strings.txt"
+          grep -F 'text keyboard off for PSN' "$ipa_check/strings.txt"
+          grep -F 'Ignored switch ACK without a pending request' "$ipa_check/strings.txt"
+          grep -F 'Stream BANG reply' "$ipa_check/strings.txt"
+          grep -F 'PS5 start command attempt=' "$ipa_check/strings.txt"
+          grep -F 'Console start confirmed (member and registration data)' "$ipa_check/strings.txt"
+          shasum -a 256 build/iPlay5.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPlay5-PSN-IPA-${{ github.run_number }}
+          path: build/iPlay5.ipa
+          if-no-files-found: error

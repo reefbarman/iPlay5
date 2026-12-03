@@ -1,0 +1,356 @@
+--- a/include/chiaki/streamconnection.h
++++ b/include/chiaki/streamconnection.h
+@@ -31,6 +31,9 @@
+ {
+ 	struct chiaki_session_t *session;
+ 	ChiakiLog *log;
++	// Fixed diagnostic labels owned by the session thread, cleared once media is negotiated.
++	const char *startup_stage;
++	ChiakiErrorCode startup_result;
+ 	ChiakiTakion takion;
+ 	uint8_t *ecdh_secret;
+ 	size_t ecdh_secret_size;
+--- a/src/streamconnection.c
++++ b/src/streamconnection.c
+@@ -5,6 +5,7 @@
+ #include <chiaki/streamconnection.h>
+ #include <chiaki/session.h>
+ #include <chiaki/launchspec.h>
++#include "psn_trace.h"
+ #include <chiaki/base64.h>
+ #include <chiaki/audio.h>
+ #include <chiaki/video.h>
+@@ -70,6 +71,8 @@
+ {
+ 	stream_connection->session = session;
+ 	stream_connection->log = session->log;
++	stream_connection->startup_stage = NULL;
++	stream_connection->startup_result = CHIAKI_ERR_SUCCESS;
+ 	stream_connection->packet_loss_max = packet_loss_max;
+ 
+ 	stream_connection->ecdh_secret = NULL;
+@@ -153,7 +156,26 @@
+ static bool state_finished_cond_check(void *user)
+ {
+ 	ChiakiStreamConnection *stream_connection = user;
+-	return stream_connection->state_finished || stream_connection->should_stop || stream_connection->remote_disconnected;
++	return stream_connection->state_finished || stream_connection->state_failed
++		|| stream_connection->should_stop || stream_connection->remote_disconnected;
++}
++
++// Called with state_mutex held. A terminal reply wakes the waiter even when the
++// console rejects the parameters or the receiver fails to process them.
++static ChiakiErrorCode wait_for_startup_reply(ChiakiStreamConnection *connection)
++{
++	uint64_t start = connection->session->rudp ? psn_trace_begin(connection->log, connection->startup_stage) : 0;
++	ChiakiErrorCode err = chiaki_cond_timedwait_pred(&connection->state_cond, &connection->state_mutex,
++			EXPECT_TIMEOUT_MS, state_finished_cond_check, connection);
++	if(connection->should_stop)
++		err = CHIAKI_ERR_CANCELED;
++	else if(connection->remote_disconnected)
++		err = CHIAKI_ERR_DISCONNECTED;
++	else if(connection->state_failed)
++		err = connection->state == STATE_TAKION_CONNECT ? CHIAKI_ERR_DISCONNECTED : CHIAKI_ERR_INVALID_RESPONSE;
++	if(connection->session->rudp)
++		psn_trace_result(connection->log, connection->startup_stage, start, err);
++	return err;
+ }
+ 
+ /*
+@@ -272,6 +294,7 @@
+ 	ChiakiSession *session = stream_connection->session;
+ 	ChiakiErrorCode err;
+ 
++	stream_connection->startup_stage = "Media receiver setup";
+ 	ChiakiTakionConnectInfo takion_info;
+ 	takion_info.log = stream_connection->log;
+ 	takion_info.disable_audio_video = stream_connection->session->connect_info.disable_audio_video;
+@@ -300,12 +323,6 @@
+ 	err = chiaki_mutex_lock(&stream_connection->state_mutex);
+ 	assert(err == CHIAKI_ERR_SUCCESS);
+ 
+-#define CHECK_STOP(quit_label) do { \
+-	if(stream_connection->should_stop) \
+-	{ \
+-		goto quit_label; \
+-	} } while(0)
+-
+ 	stream_connection->audio_receiver = chiaki_audio_receiver_new(session, &stream_connection->packet_stats);
+ 	if(!stream_connection->audio_receiver)
+ 	{
+@@ -335,6 +352,7 @@
+ 	}
+ 
+ 	stream_connection->state = STATE_TAKION_CONNECT;
++	stream_connection->startup_stage = "Stream Takion handshake";
+ 	stream_connection->state_finished = false;
+ 	stream_connection->state_failed = false;
+ 	err = chiaki_takion_connect(&stream_connection->takion, &takion_info, socket);
+@@ -353,9 +371,7 @@
+ 		goto close_takion;
+ 	}
+ 
+-	err = chiaki_cond_timedwait_pred(&stream_connection->state_cond, &stream_connection->state_mutex, EXPECT_TIMEOUT_MS, state_finished_cond_check, stream_connection);
+-	assert(err == CHIAKI_ERR_SUCCESS || err == CHIAKI_ERR_TIMEOUT);
+-	CHECK_STOP(close_takion);
++	err = wait_for_startup_reply(stream_connection);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		CHIAKI_LOGE(session->log, "StreamConnection Takion connect failed");
+@@ -365,7 +381,11 @@
+ 	if(session->connect_info.enable_takion_v20 && chiaki_target_is_ps5(session->target))
+ 	{
+ 		stream_connection_negotiate_takion_v20(stream_connection);
+-		CHECK_STOP(close_takion);
++		if(stream_connection->should_stop)
++		{
++			err = CHIAKI_ERR_CANCELED;
++			goto err_congestion_control;
++		}
+ 	}
+ 
+ 	CHIAKI_LOGI(session->log, "StreamConnection sending big");
+@@ -373,6 +393,7 @@
+ 	stream_connection->state = STATE_EXPECT_BANG;
+ 	stream_connection->state_finished = false;
+ 	stream_connection->state_failed = false;
++	stream_connection->startup_stage = "Stream BIG send";
+ 	err = stream_connection_send_big(stream_connection);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+@@ -380,21 +401,19 @@
+ 		goto disconnect;
+ 	}
+ 
+-	err = chiaki_cond_timedwait_pred(&stream_connection->state_cond, &stream_connection->state_mutex, EXPECT_TIMEOUT_MS, state_finished_cond_check, stream_connection);
+-	assert(err == CHIAKI_ERR_SUCCESS || err == CHIAKI_ERR_TIMEOUT);
+-	CHECK_STOP(disconnect);
+-
+-	if(!stream_connection->state_finished)
++	stream_connection->startup_stage = "Stream BANG reply";
++	err = wait_for_startup_reply(stream_connection);
++	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		if(err == CHIAKI_ERR_TIMEOUT)
+ 			CHIAKI_LOGE(session->log, "StreamConnection bang receive timeout");
+ 
+ 		CHIAKI_LOGE(session->log, "StreamConnection didn't receive bang or failed to handle it");
+-		err = CHIAKI_ERR_UNKNOWN;
+ 		goto disconnect;
+ 	}
+ 	CHIAKI_LOGI(session->log, "StreamConnection successfully received bang");
+ 	stream_connection->state = STATE_EXPECT_STREAMINFO;
++	stream_connection->startup_stage = "Stream parameters (STREAMINFO)";
+ 	stream_connection->state_finished = false;
+ 	stream_connection->state_failed = false;
+ 	if(stream_connection->streaminfo_early_buf)
+@@ -403,23 +422,19 @@
+ 		free(stream_connection->streaminfo_early_buf);
+ 		stream_connection->streaminfo_early_buf = NULL;
+ 	}
+-	if(!stream_connection->state_finished)
+-		err = chiaki_cond_timedwait_pred(&stream_connection->state_cond, &stream_connection->state_mutex, EXPECT_TIMEOUT_MS, state_finished_cond_check, stream_connection);
+-	assert(err == CHIAKI_ERR_SUCCESS || err == CHIAKI_ERR_TIMEOUT);
+-	CHECK_STOP(disconnect);
+-
+-	if(!stream_connection->state_finished)
++	err = wait_for_startup_reply(stream_connection);
++	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		if(err == CHIAKI_ERR_TIMEOUT)
+ 			CHIAKI_LOGE(session->log, "StreamConnection streaminfo receive timeout");
+ 
+ 		CHIAKI_LOGE(session->log, "StreamConnection didn't receive streaminfo");
+-		err = CHIAKI_ERR_UNKNOWN;
+ 		goto disconnect;
+ 	}
+ 
+ 	CHIAKI_LOGI(session->log, "StreamConnection successfully received streaminfo");
+ 
++	stream_connection->startup_stage = "Controller feedback setup";
+ 	err = chiaki_mutex_lock(&stream_connection->feedback_sender_mutex);
+ 	assert(err == CHIAKI_ERR_SUCCESS);
+ 	err = chiaki_feedback_sender_init(&stream_connection->feedback_sender, &stream_connection->takion);
+@@ -439,6 +454,7 @@
+ 
+ 	ChiakiEvent event = { 0 };
+ 	event.type = CHIAKI_EVENT_CONNECTED;
++	stream_connection->startup_stage = NULL;
+ 	chiaki_mutex_unlock(&stream_connection->state_mutex);
+ 	chiaki_session_send_event(session, &event);
+ 	err = chiaki_mutex_lock(&stream_connection->state_mutex);
+@@ -939,6 +955,11 @@
+ 	}
+ 
+ 	CHIAKI_LOGI(stream_connection->log, "BANG received");
++	if(stream_connection->session->rudp)
++		PSN_TRACE(stream_connection->log, CHIAKI_LOG_INFO,
++				"Stream BANG received: version accepted=%d, encrypted key accepted=%d, peer key present=%d, signature present=%d",
++				msg.bang_payload.version_accepted, msg.bang_payload.encrypted_key_accepted,
++				ecdh_pub_key_buf.size != 0, ecdh_sig_buf.size != 0);
+ 
+ 	if(!msg.bang_payload.version_accepted)
+ 	{
+--- a/src/senkusha.c
++++ b/src/senkusha.c
+@@ -9,6 +9,7 @@
+ #include <assert.h>
+ 
+ #include "utils.h"
++#include "psn_trace.h"
+ #include "pb_utils.h"
+ 
+ #include <takion.pb.h>
+@@ -109,13 +110,14 @@
+ static bool state_finished_cond_check(void *user)
+ {
+ 	ChiakiSenkusha *senkusha = user;
+-	return senkusha->state_finished || senkusha->should_stop;
++	return senkusha->state_finished || senkusha->state_failed || senkusha->should_stop;
+ }
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_senkusha_run(ChiakiSenkusha *senkusha, uint32_t *mtu_in, uint32_t *mtu_out, uint64_t *rtt_us, chiaki_socket_t *socket)
+ {
+ 	ChiakiSession *session = senkusha->session;
+ 	ChiakiErrorCode err;
++	const char *stage = "Takion handshake";
+ 
+ 	err = chiaki_mutex_lock(&senkusha->state_mutex);
+ 	assert(err == CHIAKI_ERR_SUCCESS);
+@@ -184,6 +186,8 @@
+ 
+ 		if(senkusha->should_stop)
+ 			err = CHIAKI_ERR_CANCELED;
++		else if(senkusha->state_failed)
++			err = CHIAKI_ERR_DISCONNECTED;
+ 		else
+ 			CHIAKI_LOGE(session->log, "Senkusha Takion connect failed");
+ 
+@@ -191,6 +195,7 @@
+ 	}
+ 
+ 	CHIAKI_LOGI(session->log, "Setting takion versions");
++	stage = "Takion protocol ACK";
+ 
+ 	senkusha->state = STATE_EXPECT_PROTOCOL_ACK;
+ 	senkusha->state_finished = false;
+@@ -221,6 +226,7 @@
+ 	CHIAKI_LOGI(session->log, "Senkusha successfully set takion version");
+ 
+ 	CHIAKI_LOGI(session->log, "Senkusha sending big");
++	stage = "BANG reply";
+ 
+ 	senkusha->state = STATE_EXPECT_BANG;
+ 	senkusha->state_finished = false;
+@@ -250,6 +256,7 @@
+ 
+ 	CHIAKI_LOGI(session->log, "Senkusha successfully received bang");
+ 
++	stage = "round-trip measurement";
+ 	err = senkusha_run_rtt_test(senkusha, 0, SENKUSHA_PING_COUNT_DEFAULT, rtt_us);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+@@ -263,6 +270,7 @@
+ 	if(mtu_timeout_ms > 500)
+ 		mtu_timeout_ms = 500;
+ 
++	stage = "inbound MTU";
+ 	err = senkusha_run_mtu_in_test(senkusha, 576, 1454, 3, mtu_timeout_ms, mtu_in);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+@@ -270,6 +278,7 @@
+ 		goto disconnect;
+ 	}
+ 
++	stage = "outbound MTU";
+ 	err = senkusha_run_mtu_out_test(senkusha, *mtu_in, 576, 1454, 3, mtu_timeout_ms, mtu_out);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+@@ -287,6 +296,8 @@
+ 	chiaki_takion_close(&senkusha->takion);
+ 	CHIAKI_LOGI(session->log, "Senkusha closed takion");
+ quit:
++	if(socket && err != CHIAKI_ERR_SUCCESS)
++		PSN_TRACE(senkusha->log, CHIAKI_LOG_WARNING, "DATA measurement stopped at %s (%s)", stage, chiaki_error_string(err));
+ 	return err;
+ }
+ 
+--- a/src/ctrl.c
++++ b/src/ctrl.c
+@@ -836,6 +836,8 @@
+ 		return err;
+ 	}
+ 	memcpy(ctrl->session->session_id, fallback_session_id, sizeof(fallback_session_id));
++	if(ctrl->session->rudp)
++		PSN_TRACE(ctrl->session->log, CHIAKI_LOG_INFO, "CTRL session ID source: local fallback");
+ 	CHIAKI_LOGI(ctrl->session->log, "Ctrl set fallback session Id %s", ctrl->session->session_id);
+ 	ctrl->session->ctrl_session_id_received = true;
+ 	chiaki_mutex_unlock(&ctrl->session->state_mutex);
+@@ -988,6 +990,8 @@
+ 	chiaki_mutex_lock(&ctrl->session->state_mutex);
+ 	memcpy(ctrl->session->session_id, payload, payload_size);
+ 	ctrl->session->session_id[payload_size] = '\0';
++	if(ctrl->session->rudp)
++		PSN_TRACE(ctrl->session->log, CHIAKI_LOG_INFO, "CTRL session ID source: console");
+ 	CHIAKI_LOGI(ctrl->session->log, "Ctrl received valid Session Id: %s", ctrl->session->session_id);
+ 	ctrl->session->ctrl_session_id_received = true;
+ 	chiaki_mutex_unlock(&ctrl->session->state_mutex);
+--- a/src/session.c
++++ b/src/session.c
+@@ -733,18 +733,26 @@
+ 		if(err != CHIAKI_ERR_SUCCESS)
+ 		{
+ 			psn_trace_result(session->log, "Switch to stream send", started, err);
++			session->stream_connection.startup_stage = "Switch to stream send";
++			session->stream_connection.startup_result = err;
++			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+ 			QUIT(quit_ctrl);
+ 		}
+ 		err = chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, SESSION_EXPECT_TIMEOUT_MS, session_check_state_pred_stream_connection_switch, session);
+-		psn_trace_result(session->log, "Switch to stream ACK", started,
+-				err == CHIAKI_ERR_SUCCESS && !session->stream_connection_switch_received
+-					? CHIAKI_ERR_INVALID_RESPONSE : err);
++		CHECK_STOP(quit_ctrl);
++		if(session->ctrl_failed)
++			goto ctrl_failed;
++		if(err == CHIAKI_ERR_SUCCESS && !session->stream_connection_switch_received)
++			err = CHIAKI_ERR_INVALID_RESPONSE;
++		psn_trace_result(session->log, "Switch to stream ACK", started, err);
+ 		if(!session->stream_connection_switch_received)
+ 		{
++			session->stream_connection.startup_stage = "Switch to stream ACK";
++			session->stream_connection.startup_result = err;
++			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+ 			CHIAKI_LOGE(session->log, "Failed to receive switch to stream connection ack!");
+ 			QUIT(quit_ctrl);
+ 		}
+-		CHECK_STOP(quit_ctrl);
+ 		CHIAKI_LOGI(session->log, "Received Switch to Stream Connection Ack... Switching to Stream Connection now");
+ 	}
+ 
+@@ -763,19 +771,21 @@
+ 	}
+ 
+ 	chiaki_mutex_unlock(&session->state_mutex);
+-	uint64_t stream_started = session->rudp ? psn_trace_begin(session->log, "Stream") : 0;
++	uint64_t stream_started = session->rudp ? psn_trace_begin(session->log, "Media negotiation") : 0;
+ 	err = chiaki_stream_connection_run(&session->stream_connection, data_sock);
++	session->stream_connection.startup_result = err;
+ 	if(session->rudp)
+-		psn_trace_result(session->log, "Stream", stream_started, err);
++		psn_trace_result(session->log, "Media connection", stream_started, err);
+ 	chiaki_mutex_lock(&session->state_mutex);
+ 	if(err == CHIAKI_ERR_DISCONNECTED)
+ 	{
+ 		CHIAKI_LOGE(session->log, "Remote disconnected from StreamConnection");
+-		if(!strcmp(session->stream_connection.remote_disconnect_reason, "Server shutting down"))
++		const char *reason = session->stream_connection.remote_disconnect_reason;
++		if(reason && !strcmp(reason, "Server shutting down"))
+ 			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN;
+ 		else
+ 			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_DISCONNECTED;
+-		session->quit_reason_str = strdup(session->stream_connection.remote_disconnect_reason);
++		session->quit_reason_str = reason ? strdup(reason) : NULL;
+ 	}
+ 	else if(err != CHIAKI_ERR_SUCCESS && err != CHIAKI_ERR_CANCELED)
+ 	{

@@ -1,6 +1,7 @@
 import Foundation
+import Security
 
-/// PSN sign-in used only to look up the account ID Remote Play registration needs.
+/// PSN sign-in and persistent Remote Play credentials.
 /// Same OAuth client and flow as chiaki-ng (gui/include/psnaccountid.h).
 enum PSNAuth {
 	static let clientID = "ba495a24-818c-472b-b12d-ff231c1b5745"
@@ -101,7 +102,21 @@ enum PSNAuth {
 		let userID: UInt64? =
 			if let s = info["user_id"] as? String { UInt64(s) } else { (info["user_id"] as? NSNumber)?.uint64Value }
 		guard let userID else { throw Failure.badResponse("no user ID") }
-		return encode(userID: userID)
+		
+        let id = encode(userID: userID)
+
+        let credentials = Credentials(
+            accountID: id,
+            accessToken: accessToken,
+            refreshToken: token["refresh_token"] as? String,
+            expiresAt: Date().addingTimeInterval(
+                (token["expires_in"] as? NSNumber)?.doubleValue ?? 0
+            )
+        )
+
+        try saveCredentials(credentials)
+        return id
+
 	}
 
 	/// The registration account ID is the numeric user ID as 8 little-endian bytes, base64 encoded.
@@ -109,7 +124,162 @@ enum PSNAuth {
 		withUnsafeBytes(of: userID.littleEndian) { Data($0) }.base64EncodedString()
 	}
 
-	private static var basicAuth: String {
+	
+    // MARK: - Persistent PSN credentials
+
+    struct Credentials: Codable, Sendable {
+        let accountID: String
+        let accessToken: String
+        let refreshToken: String?
+        let expiresAt: Date
+    }
+
+    private static let keychainService =
+        "iPlay5.PSN.RemotePlay"
+
+    private static var keychainQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: "credentials"
+        ]
+    }
+
+    static func saveCredentials(
+        _ credentials: Credentials
+    ) throws {
+        let data = try JSONEncoder().encode(credentials)
+
+        let attributes: [String: Any] = [
+            kSecValueData as String: data
+        ]
+
+        var status = SecItemUpdate(
+            keychainQuery as CFDictionary,
+            attributes as CFDictionary
+        )
+
+        if status == errSecItemNotFound {
+            var query = keychainQuery
+            query[kSecValueData as String] = data
+            query[kSecAttrAccessible as String] =
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+            status = SecItemAdd(
+                query as CFDictionary, nil
+            )
+        }
+
+        guard status == errSecSuccess else {
+            throw Failure.badResponse(
+                "Keychain write failed: \\(status)"
+            )
+        }
+    }
+
+    static func storedCredentials() throws -> Credentials? {
+        var query = keychainQuery
+
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var result: CFTypeRef?
+
+        let status = SecItemCopyMatching(
+            query as CFDictionary, &result
+        )
+
+        if status == errSecItemNotFound {
+            return nil
+        }
+
+        guard status == errSecSuccess,
+              let data = result as? Data else {
+            throw Failure.badResponse(
+                "Keychain read failed: \\(status)"
+            )
+        }
+
+        return try JSONDecoder().decode(
+            Credentials.self, from: data
+        )
+    }
+
+    static func clearCredentials() throws {
+        let status = SecItemDelete(
+            keychainQuery as CFDictionary
+        )
+
+        guard status == errSecSuccess ||
+              status == errSecItemNotFound else {
+            throw Failure.badResponse(
+                "Keychain delete failed: \\(status)"
+            )
+        }
+    }
+
+    static func validCredentials() async throws -> Credentials {
+        guard let current = try storedCredentials() else {
+            throw Failure.badResponse(
+                "Please sign in to PSN first."
+            )
+        }
+
+        if current.expiresAt.timeIntervalSinceNow > 120 {
+            return current
+        }
+
+        guard let refreshToken = current.refreshToken else {
+            throw Failure.badResponse(
+                "PSN session expired. Please sign in again."
+            )
+        }
+
+        var form = URLComponents()
+        form.queryItems = [
+            .init(name: "grant_type", value: "refresh_token"),
+            .init(name: "refresh_token", value: refreshToken),
+            .init(name: "scope", value: scope)
+        ]
+
+        var request = URLRequest(url: tokenURL)
+        request.httpMethod = "POST"
+
+        request.setValue(
+            basicAuth,
+            forHTTPHeaderField: "Authorization"
+        )
+
+        request.setValue(
+            "application/x-www-form-urlencoded",
+            forHTTPHeaderField: "Content-Type"
+        )
+
+        request.httpBody = form.percentEncodedQuery?
+            .replacingOccurrences(of: "+", with: "%2B")
+            .data(using: .utf8)
+
+        let token = try await json(request)
+
+        guard let accessToken = token["access_token"] as? String else {
+            throw Failure.badResponse("No refreshed access token")
+        }
+
+        let updated = Credentials(
+            accountID: current.accountID,
+            accessToken: accessToken,
+            refreshToken:
+                token["refresh_token"] as? String ?? refreshToken,
+            expiresAt: Date().addingTimeInterval(
+                (token["expires_in"] as? NSNumber)?.doubleValue ?? 0
+            )
+        )
+
+        try saveCredentials(updated)
+        return updated
+    }
+
+    private static var basicAuth: String {
 		"Basic " + Data("\(clientID):\(clientSecret)".utf8).base64EncodedString()
 	}
 

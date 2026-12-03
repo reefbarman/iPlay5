@@ -27,7 +27,7 @@ With a controller, holding **Select + Start** for a second also opens the menu. 
 
 ## Typing on your phone
 
-When the PS5 opens a text box (search, messages, Wi-Fi passwords), a **Type on your phone** box appears with the iOS keyboard. Type and tap **Send**, instead of picking letters on the PS5's keyboard.
+On a local connection, **Type on your phone** opens the iOS keyboard when the PS5 asks for text. Type and tap **Send**. In PSN Remote Play, enter text on the PS5's on-screen keyboard using the virtual controls or a connected controller.
 
 ## Screenshots
 

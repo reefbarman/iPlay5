@@ -183,9 +183,43 @@ extern "C"
         bool network_smoothing;
     } CKSessionConfig;
 
+
+    // PSN Remote Play
+    typedef void (*CKPSNDeviceCallback)(
+        void *user,
+        const char *name,
+        const char *uid,
+        bool ps5,
+        bool remoteplay_enabled);
+
+    bool ck_psn_available(void);
+
+    int ck_psn_list_devices(
+        const char *token,
+        bool ps5,
+        CKPSNDeviceCallback callback,
+        void *user);
+
     typedef struct CKSession CKSession;
 
     CKSession *ck_session_create(const CKSessionConfig *config, const CKSessionCallbacks *callbacks);
+
+    typedef struct CKPSNCancellation CKPSNCancellation;
+    CKPSNCancellation *ck_psn_cancellation_create(void);
+    void ck_psn_cancellation_request(CKPSNCancellation *cancel);
+    void ck_psn_cancellation_destroy(CKPSNCancellation *cancel);
+
+    // PSN internet connection. Call on a background thread. Keep cancel alive
+    // until this call returns. Requesting cancellation is safe on another thread.
+    CKSession *ck_session_create_psn(
+        const CKSessionConfig *config,
+        const CKSessionCallbacks *callbacks,
+        const char *access_token,
+        const uint8_t console_uid[32],
+        const uint8_t account_id[8],
+        bool force_port_guessing,
+        CKPSNCancellation *cancel);
+
     int ck_session_start(CKSession *session);
     /// Asks the session to stop; CK_EVENT_QUIT follows.
     void ck_session_stop(CKSession *session);

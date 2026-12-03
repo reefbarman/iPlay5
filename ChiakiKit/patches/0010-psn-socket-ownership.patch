@@ -1,0 +1,170 @@
+--- a/src/remote/holepunch.c
++++ b/src/remote/holepunch.c
+@@ -339,6 +339,7 @@
+     UPNPGatewayStatus gw_status;
+     ChiakiThread upnp_thread;
+     bool upnp_thread_running;
++    bool upnp_thread_created;
+ 
+     uint8_t data1[16];
+     uint8_t data2[16];
+@@ -754,7 +755,11 @@
+     Session *session = malloc(sizeof(Session));
+     if(!session)
+         return NULL;
+-    make_oauth2_header(&session->oauth_header, psn_oauth2_token);
++    if(make_oauth2_header(&session->oauth_header, psn_oauth2_token) != CHIAKI_ERR_SUCCESS)
++    {
++        free(session);
++        return NULL;
++    }
+     session->session_id_header = NULL;
+     session->log = log;
+ 
+@@ -763,6 +768,7 @@
+     session->ws_notification_queue = createNq();
+     if(!session->ws_notification_queue)
+     {
++        free(session->oauth_header);
+         free(session);
+         return NULL;
+     }
+@@ -793,6 +799,7 @@
+     session->gw.data = NULL;
+     session->gw_status = GATEWAY_STATUS_UNKNOWN;
+     session->upnp_thread_running = false;
++    session->upnp_thread_created = false;
+ 
+     ChiakiErrorCode err;
+     err = chiaki_mutex_init(&session->notif_mutex, false);
+@@ -867,6 +874,7 @@
+     if(!session->gw.urls)
+     {
+         free(session->gw.data);
++        session->gw.data = NULL;
+         return CHIAKI_ERR_MEMORY;
+     }
+ 
+@@ -890,6 +898,7 @@
+         return CHIAKI_ERR_SUCCESS;
+     }
+ 
++    session->upnp_thread_created = true;
+     chiaki_mutex_lock(&session->state_mutex);
+     while(session->upnp_thread_running)
+     {
+@@ -908,6 +917,7 @@
+     chiaki_mutex_unlock(&session->state_mutex);
+ 
+     chiaki_thread_join(&session->upnp_thread, NULL);
++    session->upnp_thread_created = false;
+     return CHIAKI_ERR_SUCCESS;
+ }
+ 
+@@ -1813,15 +1823,25 @@
+ {
+     if(!CHIAKI_SOCKET_IS_INVALID(session->ctrl_sock))
+         CHIAKI_SOCKET_CLOSE(session->ctrl_sock);
++    if(!CHIAKI_SOCKET_IS_INVALID(session->data_sock))
++        CHIAKI_SOCKET_CLOSE(session->data_sock);
++    if(!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
++        CHIAKI_SOCKET_CLOSE(session->ipv4_sock);
++    if(!CHIAKI_SOCKET_IS_INVALID(session->ipv6_sock))
++        CHIAKI_SOCKET_CLOSE(session->ipv6_sock);
++
+     chiaki_mutex_lock(&session->state_mutex);
+-    bool ws_open = session->ws_open;
++    bool wait_for_delete = session->ws_open && session->ws_thread_created;
+     chiaki_mutex_unlock(&session->state_mutex);
+-    if(ws_open && session->ws_thread_created)
++    chiaki_mutex_lock(&session->stop_mutex);
++    wait_for_delete = wait_for_delete && !session->ws_thread_should_stop;
++    chiaki_mutex_unlock(&session->stop_mutex);
++    if(session->session_id_header)
+     {
+         ChiakiErrorCode err = deleteSession(session);
+         if(err != CHIAKI_ERR_SUCCESS)
+             CHIAKI_LOGE(session->log, "Couldn't remove our holepunch session gracefully from PlayStation servers.");
+-        bool finished = false;
++        bool finished = !wait_for_delete || err != CHIAKI_ERR_SUCCESS;
+         Notification *notif = NULL;
+         int notif_query = NOTIFICATION_TYPE_MEMBER_DELETED | NOTIFICATION_TYPE_SESSION_DELETED;
+         while (!finished)
+@@ -1857,7 +1877,7 @@
+         }
+     }
+     stop_websocket_thread(session);
+-    if(session->upnp_thread_running)
++    if(session->upnp_thread_created)
+     {
+         CHIAKI_LOGI(session->log, "Waiting for UPnP discovery thread to finish...");
+         chiaki_thread_join(&session->upnp_thread, NULL);
+@@ -1882,6 +1902,9 @@
+         free(session->gw.data);
+         free(session->gw.urls);
+     }
++    if(session->our_offer_msg)
++        session_message_free(session->our_offer_msg);
++    free(session->local_candidates);
+     if (session->oauth_header)
+         free(session->oauth_header);
+     if(session->session_id_header)
+@@ -1914,6 +1937,8 @@
+     chiaki_cond_fini(&session->notif_cond);
+     chiaki_mutex_fini(&session->state_mutex);
+     chiaki_cond_fini(&session->state_cond);
++    chiaki_mutex_fini(&session->stop_mutex);
++    free(session);
+ }
+ 
+ CHIAKI_EXPORT void chiaki_holepunch_main_thread_cancel(Session *session, bool stop_thread)
+--- a/src/streamconnection.c
++++ b/src/streamconnection.c
+@@ -275,7 +275,8 @@
+ 	ChiakiTakionConnectInfo takion_info;
+ 	takion_info.log = stream_connection->log;
+ 	takion_info.disable_audio_video = stream_connection->session->connect_info.disable_audio_video;
+-	takion_info.close_socket = true;
++	// The PSN holepunch session owns its DATA socket until teardown.
++	takion_info.close_socket = socket == NULL;
+ 	if(!socket)
+ 	{
+ 		takion_info.sa_len = session->connect_info.host_addrinfo_selected->ai_addrlen;
+--- a/src/takion.c
++++ b/src/takion.c
+@@ -302,6 +302,7 @@
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		CHIAKI_LOGE(takion->log, "Takion failed to create stop pipe");
++		ret = err;
+ 		goto error_send_buffer_active_mutex;
+ 	}
+ 
+@@ -312,6 +313,7 @@
+ 		if(err != CHIAKI_ERR_SUCCESS && err != CHIAKI_ERR_TIMEOUT)
+ 		{
+ 			CHIAKI_LOGE(takion->log, "Takion had problem reading extra messages from socket using PSN Connection with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
++			ret = err;
+ 			goto error_sock;
+ 		}
+ 		int r = takion_set_rcvbuf(takion);
+@@ -493,13 +495,18 @@
+ 	}
+ 
+ 	err = chiaki_thread_create(&takion->thread, takion_thread_func, takion);
++	if(err != CHIAKI_ERR_SUCCESS)
++	{
++		ret = err;
++		goto error_sock;
++	}
+ 
+ 	chiaki_thread_set_name(&takion->thread, "Chiaki Takion");
+ 
+ 	return CHIAKI_ERR_SUCCESS;
+ 
+ error_sock:
+-	if(!CHIAKI_SOCKET_IS_INVALID(takion->sock))
++	if(takion->close_socket && !CHIAKI_SOCKET_IS_INVALID(takion->sock))
+ 	{
+ 		CHIAKI_SOCKET_CLOSE(takion->sock);
+ 		takion->sock = CHIAKI_INVALID_SOCKET;

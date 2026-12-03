@@ -1,0 +1,132 @@
+--- a/include/chiaki/regist.h
++++ b/include/chiaki/regist.h
+@@ -56,6 +56,7 @@
+ 	uint8_t server_mac[6];
+ 	char server_nickname[0x20];
+ 	char rp_regist_key[CHIAKI_SESSION_AUTH_SIZE]; // must be completely filled (pad with \0)
++	size_t rp_regist_key_size; // decoded length before padding
+ 	uint32_t rp_key_type;
+ 	uint8_t rp_key[0x10];
+ 	uint32_t console_pin;
+--- a/include/chiaki/session.h
++++ b/include/chiaki/session.h
+@@ -230,6 +230,7 @@
+ 		struct addrinfo *host_addrinfo_selected;
+ 		char hostname[256];
+ 		char regist_key[CHIAKI_RPCRYPT_KEY_SIZE];
++		size_t psn_regist_key_size;
+ 		uint8_t morning[CHIAKI_RPCRYPT_KEY_SIZE];
+ 		uint8_t did[CHIAKI_RP_DID_SIZE];
+ 		ChiakiConnectVideoProfile video_profile;
+--- a/src/regist.c
++++ b/src/regist.c
+@@ -811,8 +811,13 @@
+ 	}
+ 
+ 	uint8_t *payload = buf + header_size;
+-	size_t payload_size = buf_filled_size - header_size;
+-	chiaki_rpcrypt_decrypt(rpcrypt, 0, payload, payload, payload_size);
++	size_t payload_size = content_size;
++	err = chiaki_rpcrypt_decrypt(rpcrypt, 0, payload, payload, payload_size);
++	if(err != CHIAKI_ERR_SUCCESS)
++	{
++		CHIAKI_LOGE(regist->log, "Regist response decryption failed: %s", chiaki_error_string(err));
++		return err;
++	}
+ 
+ 	CHIAKI_LOGI(regist->log, "Regist response payload (decrypted):");
+ 	chiaki_log_hexdump(regist->log, CHIAKI_LOG_VERBOSE, payload, payload_size);
+@@ -867,20 +872,19 @@
+ 		COPY_STRING(server_nickname, ps5 ? "PS5-Nickname" : "PS4-Nickname")
+ #undef COPY_STRING
+ 
+-		if(strcmp(header->key, ps5 ? "PS5-RegistKey" : "PS4-RegistKey") == 0)
++		if(strcasecmp(header->key, ps5 ? "PS5-RegistKey" : "PS4-RegistKey") == 0)
+ 		{
+ 			memset(host->rp_regist_key, 0, sizeof(host->rp_regist_key));
+ 			size_t buf_size = sizeof(host->rp_regist_key);
+ 			err = parse_hex((uint8_t *)host->rp_regist_key, &buf_size, header->value, strlen(header->value));
+-			if(err != CHIAKI_ERR_SUCCESS)
+-			{
++			if(err != CHIAKI_ERR_SUCCESS || buf_size == 0)
++			{
++				chiaki_http_header_free(headers);
+ 				CHIAKI_LOGE(regist->log, "Regist received invalid RegistKey in response");
+-				memset(host->rp_regist_key, 0, sizeof(host->rp_regist_key));
+-			}
+-			else
+-			{
+-				regist_key_found = true;
+-			}
++				return CHIAKI_ERR_INVALID_RESPONSE;
++			}
++			host->rp_regist_key_size = buf_size;
++			regist_key_found = true;
+ 		}
+ 		else if(strcmp(header->key, "RP-KeyType") == 0)
+ 		{
+--- a/src/session.c
++++ b/src/session.c
+@@ -930,17 +930,10 @@
+ 	else
+ 		path = "/sie/ps4/rp/sess/init";
+ 
+-	size_t regist_key_len = sizeof(session->connect_info.regist_key);
+-	for(size_t i=0; i<regist_key_len; i++)
+-	{
+-		if(!session->connect_info.regist_key[i])
+-		{
+-			regist_key_len = i;
+-			break;
+-		}
+-	}
+ 	char regist_key_hex[sizeof(session->connect_info.regist_key) * 2 + 1];
+-	ChiakiErrorCode err = format_hex(regist_key_hex, sizeof(regist_key_hex), (uint8_t *)session->connect_info.regist_key, regist_key_len);
++	ChiakiErrorCode err = format_session_regist_key(regist_key_hex, sizeof(regist_key_hex),
++			session->connect_info.regist_key, sizeof(session->connect_info.regist_key),
++			session->holepunch_session != NULL, session->connect_info.psn_regist_key_size);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		if(!CHIAKI_SOCKET_IS_INVALID(session_sock))
+@@ -1147,6 +1140,7 @@
+ 			}
+ 			memcpy(session->connect_info.morning, event->registered_host->rp_key, sizeof(session->connect_info.morning));
+ 			memcpy(session->connect_info.regist_key, event->registered_host->rp_regist_key, sizeof(session->connect_info.regist_key));
++			session->connect_info.psn_regist_key_size = event->registered_host->rp_regist_key_size;
+ 			if(!session->connect_info.ps5 && !session->auto_regist)
+ 			{
+ 				ChiakiEvent event_start = { 0 };
+--- a/src/utils.h
++++ b/src/utils.h
+@@ -24,6 +24,7 @@
+ 
+ #include <stdint.h>
+ #include <limits.h>
++#include <string.h>
+ 
+ static inline ChiakiErrorCode set_port(struct sockaddr *sa, uint16_t port)
+ {
+@@ -228,4 +228,23 @@
+ 	return CHIAKI_ERR_SUCCESS;
+ }
+ 
++static inline ChiakiErrorCode format_session_regist_key(char *hex, size_t hex_capacity,
++		const char *key, size_t key_capacity, bool psn, size_t psn_key_size)
++{
++	size_t key_size = psn_key_size;
++	if(psn)
++	{
++		// A key decoded from the console is binary, including any zero bytes.
++		if(key_size == 0 || key_size > key_capacity)
++			return CHIAKI_ERR_INVALID_DATA;
++	}
++	else
++	{
++		// Previously linked LAN consoles have only the original padded key.
++		const char *padding = memchr(key, 0, key_capacity);
++		key_size = padding ? (size_t)(padding - key) : key_capacity;
++	}
++	return format_hex(hex, hex_capacity, (const uint8_t *)key, key_size);
++}
++
+ #endif // CHIAKI_UTILS_H

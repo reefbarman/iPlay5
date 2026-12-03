@@ -1,0 +1,40 @@
+--- a/src/rpcrypt.c
++++ b/src/rpcrypt.c
+@@ -2271,31 +2271,14 @@
+ 	buf[CHIAKI_RPCRYPT_KEY_SIZE + 6] = (uint8_t)((counter >> 0x08) & 0xff);
+ 	buf[CHIAKI_RPCRYPT_KEY_SIZE + 7] = (uint8_t)((counter >> 0x00) & 0xff);
+ 
+-	uint8_t hmac[CHIAKI_RPCRYPT_KEY_SIZE];
+-	unsigned int hmac_len = 0;
+-
+-
+-	mbedtls_md_context_t ctx;
+-	mbedtls_md_type_t type = MBEDTLS_MD_SHA256;
+-
+-	mbedtls_md_init(&ctx);
+-
+-#define GOTO_ERROR(err) do { \
+-	if((err) !=0){ \
+-		goto error;} \
+-	} while(0)
+-	// https://tls.mbed.org/module-level-design-hashing
+-	GOTO_ERROR(mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(type) , 1));
+-	GOTO_ERROR(mbedtls_md_hmac_starts(&ctx, hmac_key, HMAC_KEY_SIZE));
+-	GOTO_ERROR(mbedtls_md_hmac_update(&ctx, (const unsigned char *) buf, sizeof(buf)));
+-	GOTO_ERROR(mbedtls_md_hmac_finish(&ctx, hmac));
+-#undef GOTO_ERROR
++	// HMAC writes the entire SHA-256 digest. Only its first 16 bytes form the IV.
++	uint8_t hmac[32];
++	const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
++	if(!md || mbedtls_md_hmac(md, hmac_key, HMAC_KEY_SIZE, buf, sizeof(buf), hmac) != 0)
++		return CHIAKI_ERR_UNKNOWN;
++
+ 	memcpy(iv, hmac, CHIAKI_RPCRYPT_KEY_SIZE);
+-	mbedtls_md_free(&ctx);
+ 	return CHIAKI_ERR_SUCCESS;
+-error:
+-	mbedtls_md_free(&ctx);
+-	return CHIAKI_ERR_UNKNOWN;
+ }
+ 
+ 

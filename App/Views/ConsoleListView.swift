@@ -8,6 +8,8 @@ struct ConsoleListView: View {
 	@State private var discovery = LANDiscovery()
 	@State private var gamepad = ListGamepadNavigator()
 	@State private var showingAdd = false
+	@State private var showingPSN = false
+	@State private var pendingPSNConsole: Console?
 	@State private var showingSettings = false
 	@State private var playing: Console?
 	/// Whether `playing` dials the console's remote address
@@ -18,13 +20,24 @@ struct ConsoleListView: View {
 
 	/// The controller only drives the list when nothing is covering it
 	private var gamepadActive: Bool {
-		playing == nil && !showingAdd && !showingSettings && consoleSettings == nil
+		playing == nil && !showingAdd && !showingPSN && !showingSettings && consoleSettings == nil
 	}
 
 	var body: some View {
 		NavigationStack {
 			ScrollViewReader { proxy in
 			List {
+                Section("Internet Remote Play") {
+                    Button {
+                        showingPSN = true
+                    } label: {
+                        Label(
+                            "PSN Remote Play",
+                            systemImage: "globe"
+                        )
+                    }
+                }
+
 				if store.consoles.isEmpty {
 					ContentUnavailableView {
 						Label("No consoles yet", systemImage: "playstation.logo")
@@ -78,6 +91,21 @@ struct ConsoleListView: View {
 				AddConsoleView()
 					.onAppear { discovery.stop() } // the sheet runs its own sweep
 			}
+            .sheet(
+                isPresented: $showingPSN,
+                onDismiss: {
+                    if let console = pendingPSNConsole {
+                        pendingPSNConsole = nil
+                        playingRemote = false
+                        playing = console
+                    }
+                }
+            ) {
+                PSNRemotePlayView { console in
+                    pendingPSNConsole = console
+                    showingPSN = false
+                }
+            }
 			.sheet(isPresented: $showingSettings) { SettingsView() }
 			.sheet(item: $consoleSettings) { console in ConsoleSettingsView(consoleID: console.id) }
 			.fullScreenCover(item: $playing) { console in

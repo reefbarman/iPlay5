@@ -14,6 +14,7 @@ BUILD_NUMBER="${BUILD_NUMBER:-1}"
 BUNDLE_ID="${BUNDLE_ID:-io.github.reefbarman.iplay5}"
 # Settings › About › Source code links here. Tagged releases point at their tag
 if [ "$VERSION" = 0.0.0 ]; then SOURCE_REF="${SOURCE_REF:-main}"; else SOURCE_REF="${SOURCE_REF:-v$VERSION}"; fi
+SOURCE_COMMIT="${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || printf unknown)}"
 DERIVED="$ROOT/build/DerivedData-ipa"
 STAGE="$ROOT/build/ipa"
 OUT="$ROOT/build/iPlay5.ipa"
@@ -24,7 +25,7 @@ xcodegen generate
 xcodebuild -project iPlay5.xcodeproj -scheme iPlay5 -configuration Release \
 	-destination 'generic/platform=iOS' -derivedDataPath "$DERIVED" \
 	CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
-	IPLAY5_BUNDLE_ID="$BUNDLE_ID" IPLAY5_SOURCE_REF="$SOURCE_REF" \
+	IPLAY5_BUNDLE_ID="$BUNDLE_ID" IPLAY5_SOURCE_REF="$SOURCE_REF" IPLAY5_SOURCE_COMMIT="$SOURCE_COMMIT" \
 	MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
 	build
 

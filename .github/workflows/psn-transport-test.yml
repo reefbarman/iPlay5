@@ -1,0 +1,30 @@
+name: Experimental PSN transport compile
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - psn-remote-play
+permissions:
+  contents: read
+jobs:
+  transport:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build tools
+        run: brew install cmake ninja
+      - name: Compile device transport
+        env:
+          SLICES: ios
+          IPLAY5_PSN_TRANSPORT: 'ON'
+        run: scripts/build-chiaki.sh
+      - name: Verify real transport symbols
+        run: |
+          nm -gU build/chiakikit/ios/libChiakiKit.a | grep ' _chiaki_holepunch_session_init$'
+          nm -gU build/chiakikit/ios/libChiakiKit.a | grep ' _curl_ws_send$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experimental-chiakikit
+          path: Frameworks/ChiakiKit.xcframework
